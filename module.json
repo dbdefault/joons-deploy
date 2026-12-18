@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "product": "JOONS 3.0",
+  "module": "JOONS Deploy 261218",
+  "revision": "261218",
+  "repository": "dbdefault/joons-deploy",
+  "transport": "stdio",
+  "executable": "joons-deploy",
+  "args": [
+    "serve"
+  ],
+  "targets": [
+    "windows-x86_64",
+    "linux-x86_64"
+  ],
+  "tools": [
+    {
+      "id": "deploy.plan",
+      "category": "Deployment/Plan",
+      "description": "Read a sanitized deployment plan preview without contacting remote hosts or modifying state."
+    },
+    {
+      "id": "deploy.versions",
+      "category": "Deployment/Inventory",
+      "description": "Read configured deployment targets and local installed version summaries without modifying state."
+    }
+  ]
+}

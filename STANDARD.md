@@ -1,0 +1,11 @@
+# JOONS 3.0 · Module standard 1
+
+The product name is exactly **JOONS 3.0**. Use a stable joons- prefixed repository and executable basename. Display the module name and six-digit YYMMDD revision separately. Resolve releases by immutable commit and artifact SHA-256. The revision alone cannot identify a build.
+
+Use [module.json](module.json) and the [manifest schema](schema/module.schema.json). Keep unique tool IDs, English one-line descriptions and categories in the manifest. Validate the exact MCP tool set, input and output schemas, read-only annotations and a real safe call. Compare fixed examples exactly and validate live values by type, range and invariants. The [legacy schema](schema/legacy-module.schema.json) describes the original Developer and Release manifests. They omit version, repository and target fields. Never infer publishing authorization from a manifest.
+
+Use Rust edition 2024, rmcp pinned to =3.16.0 for this baseline, Cargo.lock, MIT licensing and English documentation. Use upstream libraries and programs. Launch the verified executable with serve over stdio. Reserve stdout for MCP and send tracing to stderr. Use explicit process arguments and a minimal trusted environment. Keep execution approvals, secrets and publishing authority outside read-only tools. No arbitrary commands in a contract.
+
+Keep [Developer](https://github.com/dbdefault/joons-developer) and [Release](https://github.com/dbdefault/joons-release) as independent sources. Developer checks modules. Release verifies and activates builds. Check reports system counters. The combined DevKit is archived. The original Developer probe and Release packaging still require generalization before they can certify this module.
+
+For changes use isolated worktrees and synthetic fixtures. Keep contracts stable across parallel work. Review incompatible changes under a new schema version. Run local fmt, clippy, locked tests and build, secret and dependency checks. Record commit, tree, toolchain, target, receipt and hashes. Verify the same commit and downloaded assets on Windows and Linux x86_64. Publish checksums for both archives. Test one target at a time with an actual MCP call and retain rollback slots. Keep private inventories and credentials outside release assets.

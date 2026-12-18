@@ -1,0 +1,60 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JOONS 3.0 deploy.versions output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "product",
+    "module",
+    "revision",
+    "build_commit",
+    "configured",
+    "targets",
+    "summary"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "product": { "type": "string", "const": "JOONS 3.0" },
+    "module": { "type": "string", "const": "JOONS Deploy 261218" },
+    "revision": { "type": "string", "const": "261218" },
+    "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "configured": { "type": "boolean" },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "alias",
+          "platform",
+          "groups",
+          "consumer",
+          "active_receipt",
+          "active_commit",
+          "state"
+        ],
+        "properties": {
+          "alias": { "type": "string" },
+          "platform": { "type": "string" },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "consumer": { "type": "string" },
+          "active_receipt": { "type": ["string", "null"] },
+          "active_commit": { "type": ["string", "null"] },
+          "state": { "type": "string" }
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["total", "installed", "uninstalled", "unknown"],
+      "properties": {
+        "total": { "type": "integer", "minimum": 0 },
+        "installed": { "type": "integer", "minimum": 0 },
+        "uninstalled": { "type": "integer", "minimum": 0 },
+        "unknown": { "type": "integer", "minimum": 0 }
+      }
+    }
+  }
+}

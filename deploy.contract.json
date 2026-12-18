@@ -1,0 +1,66 @@
+{
+  "schema_version": 1,
+  "args": [
+    "serve"
+  ],
+  "contracts": [
+    {
+      "tool": "deploy.plan",
+      "arguments": {},
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "product",
+          "module",
+          "revision",
+          "build_commit",
+          "configured",
+          "action",
+          "targets",
+          "prerequisites",
+          "warnings"
+        ],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "product": { "type": "string", "const": "JOONS 3.0" },
+          "module": { "type": "string", "const": "JOONS Deploy 261218" },
+          "revision": { "type": "string", "const": "261218" },
+          "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "configured": { "type": "boolean" },
+          "action": { "type": "string" },
+          "targets": { "type": "array" },
+          "prerequisites": { "type": "object" },
+          "warnings": { "type": "array" }
+        }
+      }
+    },
+    {
+      "tool": "deploy.versions",
+      "arguments": {},
+      "output_schema": {
+        "type": "object",
+        "required": [
+          "schema_version",
+          "product",
+          "module",
+          "revision",
+          "build_commit",
+          "configured",
+          "targets",
+          "summary"
+        ],
+        "properties": {
+          "schema_version": { "type": "integer", "const": 1 },
+          "product": { "type": "string", "const": "JOONS 3.0" },
+          "module": { "type": "string", "const": "JOONS Deploy 261218" },
+          "revision": { "type": "string", "const": "261218" },
+          "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+          "configured": { "type": "boolean" },
+          "targets": { "type": "array" },
+          "summary": { "type": "object" }
+        }
+      }
+    }
+  ]
+}

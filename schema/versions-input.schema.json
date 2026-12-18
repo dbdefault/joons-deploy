@@ -1,0 +1,25 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JOONS 3.0 deploy.versions input",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "group": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional logical group alias to filter configured targets."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional logical host alias to inspect."
+    },
+    "module": {
+      "type": "string",
+      "pattern": "^joons-[a-z0-9-]+$",
+      "description": "Optional approved module identifier."
+    }
+  }
+}

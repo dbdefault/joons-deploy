@@ -1,0 +1,64 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JOONS 3.0 deploy.plan output",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "product",
+    "module",
+    "revision",
+    "build_commit",
+    "configured",
+    "action",
+    "requested_module",
+    "requested_tag",
+    "targets",
+    "prerequisites",
+    "warnings"
+  ],
+  "properties": {
+    "schema_version": { "type": "integer", "const": 1 },
+    "product": { "type": "string", "const": "JOONS 3.0" },
+    "module": { "type": "string", "const": "JOONS Deploy 261218" },
+    "revision": { "type": "string", "const": "261218" },
+    "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
+    "configured": { "type": "boolean" },
+    "action": { "type": "string" },
+    "requested_module": { "type": ["string", "null"] },
+    "requested_tag": { "type": ["string", "null"] },
+    "targets": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["alias", "platform", "groups", "consumer", "pinned", "eligible"],
+        "properties": {
+          "alias": { "type": "string" },
+          "platform": { "type": "string" },
+          "groups": { "type": "array", "items": { "type": "string" } },
+          "consumer": { "type": "string" },
+          "pinned": { "type": "boolean" },
+          "eligible": { "type": "boolean" },
+          "reason": { "type": ["string", "null"] }
+        }
+      }
+    },
+    "prerequisites": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["ssh", "scp", "sftp", "gh", "minisign"],
+      "properties": {
+        "ssh": { "type": "boolean" },
+        "scp": { "type": "boolean" },
+        "sftp": { "type": "boolean" },
+        "gh": { "type": "boolean" },
+        "minisign": { "type": "boolean" }
+      }
+    },
+    "warnings": {
+      "type": "array",
+      "items": { "type": "string" }
+    }
+  }
+}

@@ -1,0 +1,69 @@
+# JOONS 3.0 · JOONS Deploy 261218
+
+Generic MIT-licensed deployment coordinator for **JOONS 3.0** modules on Windows and Linux `x86_64`.
+
+## Design
+
+- **Single Rust executable** (Rust Edition 2024, `rmcp =3.16.0`, no Python runtime, no resident daemon, no central database).
+- **Delegates to standard tools**:
+  - `OpenSSH` (`ssh`, `scp`/`sftp`) with `BatchMode=yes`, `StrictHostKeyChecking=yes`, `ForwardAgent=no`, `-T`, and stdin JSON payloads (no shell interpolation).
+  - `gh release download` for GitHub Releases, or approved local archives for offline operation.
+  - `Minisign` for detached signature verification (when `signature_required = true`, never downgrading to unsigned mode) and `sha2` for SHA-256 verification.
+  - Trusted target-side `joons-release` (`verify`, `apply`, `start`) for slot management, `current.json`, `history.jsonl`, and launchers.
+  - Optional `systemd` / `WinSW` restart strictly for pre-existing persistent services (never installing services or enabling linger).
+  - Real stdio MCP probe via `rmcp =3.16.0` verifying catalog and live read-only calls after activation.
+
+## External Prerequisites
+
+External OS tools remain external and are not bundled:
+
+- Controller: `ssh`, `scp`/`sftp`, optional `gh` (for GitHub downloads), optional `minisign` (for signed releases).
+- Target: OpenSSH Server (for remote targets), pre-installed trusted `joons-release` and `joons-deploy` binaries (one-time independent bootstrap). Current published Linux packages require `glibc >= 2.39`.
+
+## CLI Usage
+
+```sh
+# 1. Generate a reviewable plan bound to exact archive & receipt SHA-256 pins
+joons-deploy plan --module joons-check --tag 261218-4c9a698 --group lab --out plan.json
+
+# 2. Inspect configured target versions
+joons-deploy versions --group lab --json
+
+# 3. Apply the exact operator-approved plan
+joons-deploy apply --plan plan.json --confirm <plan-sha256> --out report.json
+
+# 4. Generate and execute a fresh retry plan for pending/failed targets
+joons-deploy retry --report report.json --pending --out retry-plan.json
+joons-deploy retry --report report.json --pending --plan retry-plan.json --confirm <retry-plan-sha256>
+
+# 5. Generate and execute a fresh rollback plan to a verified previous slot
+joons-deploy rollback --host lab-linux-a --module joons-check --receipt <previous-pin> --out rollback-plan.json
+joons-deploy rollback --host lab-linux-a --module joons-check --receipt <previous-pin> --plan rollback-plan.json --confirm <rollback-plan-sha256>
+
+# 6. Run the read-only MCP stdio server
+joons-deploy serve
+```
+
+## Exit Codes
+
+- `0`: All targets verified (or unchanged and verified).
+- `1`: Hard failure, verification failure, rollback failure, or unknown post-switch state.
+- `2`: Input or configuration error.
+- `3`: Only pre-change `pending_unreachable` targets remain.
+
+## MCP Surface
+
+Only two read-only tools are exposed over stdio:
+
+- `deploy.plan`: Returns a sanitized plan preview and prerequisite summary without contacting remote hosts or modifying state. Accepts `{}`.
+- `deploy.versions`: Returns configured target aliases and local installed version summaries without remote probes. Accepts `{}`.
+
+Mutating operations (`apply`, `retry`, `rollback`) are strictly operator CLI commands.
+
+## Configuration and Independent Pins
+
+Keep private inventory (`joons-deploy.toml`) and independent trusted pins (`pins.toml`) outside public repositories. See `fixtures/joons-deploy.toml` and `fixtures/pins.toml` for synthetic examples.
+
+## License
+
+MIT License. See [LICENSE](LICENSE).

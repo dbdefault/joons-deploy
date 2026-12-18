@@ -1,0 +1,409 @@
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::SCHEMA_VERSION;
+use crate::error::{DeployError, DeployResult};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TransportKind {
+    Ssh,
+    Local,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsumerKind {
+    Stdio,
+    WebBridge,
+    Service,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DefaultsConfig {
+    #[serde(default = "default_connect_timeout")]
+    pub connect_timeout_secs: u64,
+    #[serde(default = "default_command_timeout")]
+    pub command_timeout_secs: u64,
+    #[serde(default = "default_plan_ttl")]
+    pub plan_ttl_secs: u64,
+    #[serde(default = "default_retain_slots")]
+    pub retain_healthy_slots: usize,
+    #[serde(default)]
+    pub ledger_path: Option<String>,
+}
+
+fn default_connect_timeout() -> u64 {
+    10
+}
+fn default_command_timeout() -> u64 {
+    60
+}
+fn default_plan_ttl() -> u64 {
+    900
+}
+fn default_retain_slots() -> usize {
+    2
+}
+
+impl Default for DefaultsConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout_secs: default_connect_timeout(),
+            command_timeout_secs: default_command_timeout(),
+            plan_ttl_secs: default_plan_ttl(),
+            retain_healthy_slots: default_retain_slots(),
+            ledger_path: None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRef {
+    pub manager: String, // "systemd" or "winsw"
+    pub name: String,
+    #[serde(default)]
+    pub user_unit: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetConfig {
+    pub alias: String,
+    #[serde(default)]
+    pub groups: Vec<String>,
+    pub transport: TransportKind,
+    #[serde(default)]
+    pub ssh_alias: Option<String>,
+    pub platform: String,
+    pub approved_modules: Vec<String>,
+    pub install_root: String,
+    pub staging_root: String,
+    pub release_bin: String,
+    #[serde(default)]
+    pub deploy_bin: Option<String>,
+    pub consumer: ConsumerKind,
+    #[serde(default)]
+    pub service: Option<ServiceRef>,
+    #[serde(default)]
+    pub consumer_hook: Option<String>,
+    #[serde(default)]
+    pub lock_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DeployConfig {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub defaults: DefaultsConfig,
+    #[serde(default)]
+    pub targets: Vec<TargetConfig>,
+}
+
+fn default_schema_version() -> u32 {
+    SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PlatformPin {
+    pub asset: String,
+    pub archive_sha256: String,
+    pub receipt_sha256: String,
+    #[serde(default)]
+    pub signature_asset: Option<String>,
+    #[serde(default)]
+    pub min_glibc: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ReleasePin {
+    pub module: String,
+    pub repository: String,
+    pub tag: String,
+    pub commit: String,
+    #[serde(default)]
+    pub signature_required: bool,
+    #[serde(default)]
+    pub minisign_pubkey: Option<String>,
+    pub platforms: BTreeMap<String, PlatformPin>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PinsCatalog {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub releases: Vec<ReleasePin>,
+}
+
+pub fn is_valid_sha256(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_valid_commit(s: &str) -> bool {
+    s.len() == 40
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub fn is_valid_platform(p: &str) -> bool {
+    matches!(p, "linux-x86_64" | "windows-x86_64")
+}
+
+pub fn is_valid_identifier(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+pub fn is_valid_module_id(s: &str) -> bool {
+    s.starts_with("joons-")
+        && s.len() <= 64
+        && s.bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+}
+
+pub fn current_platform() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => "linux-x86_64",
+        ("windows", "x86_64") => "windows-x86_64",
+        _ => "unsupported",
+    }
+}
+
+pub fn default_config_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("JOONS_DEPLOY_CONFIG")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(|d| {
+            PathBuf::from(d)
+                .join("joons-deploy")
+                .join("joons-deploy.toml")
+        })
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+            .map(|d| d.join("joons-deploy").join("joons-deploy.toml"))
+    }
+}
+
+pub fn default_pins_path() -> Option<PathBuf> {
+    if let Ok(p) = std::env::var("JOONS_DEPLOY_PINS")
+        && !p.trim().is_empty()
+    {
+        return Some(PathBuf::from(p));
+    }
+    default_config_path().and_then(|p| p.parent().map(|dir| dir.join("pins.toml")))
+}
+
+pub fn load_config(explicit: Option<&Path>) -> DeployResult<Option<DeployConfig>> {
+    let path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => match default_config_path() {
+            Some(p) if p.exists() => p,
+            _ => return Ok(None),
+        },
+    };
+    if !path.exists() {
+        return Err(DeployError::Config("configuration file not found".into()));
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|_| DeployError::Config("failed to read configuration file".into()))?;
+    let cfg: DeployConfig = toml::from_str(&raw)
+        .map_err(|_| DeployError::Config("invalid configuration TOML syntax or fields".into()))?;
+    cfg.validate()?;
+    Ok(Some(cfg))
+}
+
+pub fn load_pins(explicit: Option<&Path>) -> DeployResult<Option<PinsCatalog>> {
+    let path = match explicit {
+        Some(p) => p.to_path_buf(),
+        None => match default_pins_path() {
+            Some(p) if p.exists() => p,
+            _ => return Ok(None),
+        },
+    };
+    if !path.exists() {
+        return Err(DeployError::Config("trusted pins file not found".into()));
+    }
+    let raw = fs::read_to_string(&path)
+        .map_err(|_| DeployError::Config("failed to read trusted pins file".into()))?;
+    let pins: PinsCatalog = toml::from_str(&raw)
+        .map_err(|_| DeployError::Config("invalid trusted pins TOML syntax or fields".into()))?;
+    pins.validate()?;
+    Ok(Some(pins))
+}
+
+impl DeployConfig {
+    pub fn validate(&self) -> DeployResult<()> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(DeployError::Config(format!(
+                "unsupported config schema_version {}",
+                self.schema_version
+            )));
+        }
+        let mut seen = HashSet::new();
+        for t in &self.targets {
+            if !is_valid_identifier(&t.alias) {
+                return Err(DeployError::Config(format!(
+                    "invalid target alias '{}'",
+                    t.alias
+                )));
+            }
+            if !seen.insert(&t.alias) {
+                return Err(DeployError::Config(format!(
+                    "duplicate target alias '{}'",
+                    t.alias
+                )));
+            }
+            if !is_valid_platform(&t.platform) {
+                return Err(DeployError::Config(format!(
+                    "unsupported platform '{}' for target '{}'",
+                    t.platform, t.alias
+                )));
+            }
+            if t.transport == TransportKind::Ssh {
+                let alias = t.ssh_alias.as_deref().unwrap_or("");
+                if alias.is_empty()
+                    || alias.starts_with('-')
+                    || alias.chars().any(char::is_whitespace)
+                {
+                    return Err(DeployError::Config(format!(
+                        "invalid ssh_alias for target '{}'",
+                        t.alias
+                    )));
+                }
+            }
+            if t.approved_modules.is_empty()
+                || t.approved_modules.iter().any(|m| !is_valid_module_id(m))
+            {
+                return Err(DeployError::Config(format!(
+                    "invalid approved_modules for target '{}'",
+                    t.alias
+                )));
+            }
+            if t.consumer == ConsumerKind::Service {
+                let svc = t.service.as_ref().ok_or_else(|| {
+                    DeployError::Config(format!(
+                        "service consumer requires [service] for '{}'",
+                        t.alias
+                    ))
+                })?;
+                if !matches!(svc.manager.as_str(), "systemd" | "winsw") {
+                    return Err(DeployError::Config(format!(
+                        "unsupported service manager '{}' for '{}'",
+                        svc.manager, t.alias
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn select_targets(
+        &self,
+        host: Option<&str>,
+        group: Option<&str>,
+        all: bool,
+    ) -> DeployResult<Vec<&TargetConfig>> {
+        let mut selected = Vec::new();
+        if let Some(h) = host {
+            let t = self
+                .targets
+                .iter()
+                .find(|t| t.alias == h)
+                .ok_or_else(|| DeployError::Input(format!("unknown target alias '{h}'")))?;
+            selected.push(t);
+        } else if let Some(g) = group {
+            for t in &self.targets {
+                if t.groups.iter().any(|x| x == g) {
+                    selected.push(t);
+                }
+            }
+            if selected.is_empty() {
+                return Err(DeployError::Input(format!("no targets match group '{g}'")));
+            }
+        } else {
+            let _ = all;
+            selected.extend(self.targets.iter());
+        }
+        Ok(selected)
+    }
+}
+
+impl PinsCatalog {
+    pub fn validate(&self) -> DeployResult<()> {
+        if self.schema_version != SCHEMA_VERSION {
+            return Err(DeployError::Config(format!(
+                "unsupported pins schema_version {}",
+                self.schema_version
+            )));
+        }
+        for r in &self.releases {
+            if !is_valid_module_id(&r.module) {
+                return Err(DeployError::Config(format!(
+                    "invalid module '{}'",
+                    r.module
+                )));
+            }
+            if !is_valid_commit(&r.commit) {
+                return Err(DeployError::Config(format!(
+                    "invalid commit for '{}'",
+                    r.module
+                )));
+            }
+            if r.signature_required && r.minisign_pubkey.as_deref().unwrap_or("").trim().is_empty()
+            {
+                return Err(DeployError::Config(format!(
+                    "minisign_pubkey required when signature_required=true for '{}'",
+                    r.module
+                )));
+            }
+            for (plat, p) in &r.platforms {
+                if !is_valid_platform(plat) {
+                    return Err(DeployError::Config(format!(
+                        "invalid platform '{plat}' in pins"
+                    )));
+                }
+                if !is_valid_sha256(&p.archive_sha256) || !is_valid_sha256(&p.receipt_sha256) {
+                    return Err(DeployError::Config(format!(
+                        "invalid SHA-256 digest in pins for '{}' ({plat})",
+                        r.module
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_release(&self, module: &str, tag: &str) -> DeployResult<&ReleasePin> {
+        self.releases
+            .iter()
+            .find(|r| r.module == module && r.tag == tag)
+            .ok_or_else(|| {
+                DeployError::PinMismatch(format!(
+                    "no trusted pin found for module '{module}' tag '{tag}'"
+                ))
+            })
+    }
+}

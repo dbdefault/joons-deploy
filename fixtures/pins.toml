@@ -1,0 +1,20 @@
+# Synthetic independent trusted pins fixture (outside packages and plans)
+schema_version = 1
+
+[[releases]]
+module = "joons-check"
+repository = "dbdefault/joons-check"
+tag = "261218-4c9a698"
+commit = "4c9a698b507feb2f54e3ee802e46389f13a01e40"
+signature_required = false
+
+[releases.platforms.linux-x86_64]
+asset = "joons-check-261218-4c9a698-linux-x86_64.tar.gz"
+archive_sha256 = "01ca8994d9ec62c3b9fdf8e5e313083efe73d03be6281284e6ec1ffdc598be5d"
+receipt_sha256 = "75cadc7a75c37542a5414ebf7ec960a8d70e26e98c95de97093a6f5befbdbe42"
+min_glibc = "2.39"
+
+[releases.platforms.windows-x86_64]
+asset = "joons-check-261218-4c9a698-windows-x86_64.zip"
+archive_sha256 = "60f18bb42b3aad69bd38dd9ee239137c078e94a6ed2077604c4c02f3cfbb4c53"
+receipt_sha256 = "0000000000000000000000000000000000000000000000000000000000000000"

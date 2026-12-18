@@ -1,0 +1,351 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rmcp::model::{
+    CallToolRequestParams, CallToolResponse, CallToolResult, ErrorData, Implementation,
+    ListToolsResult, PaginatedRequestParams, ServerCapabilities, ServerConfig, Tool,
+    ToolAnnotations,
+};
+use rmcp::service::{RequestContext, RoleServer};
+use rmcp::{ServerHandler, ServiceExt, transport::stdio};
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+
+use crate::config::{ConsumerKind, TransportKind, load_config, load_pins};
+use crate::target::inspect_local_version;
+use crate::transport::{Prerequisites, check_prerequisites};
+use crate::{BUILD_COMMIT, MODULE, PRODUCT, REVISION, SCHEMA_VERSION};
+
+const PLAN_INPUT_SCHEMA: &str = include_str!("../schema/plan-input.schema.json");
+const PLAN_OUTPUT_SCHEMA: &str = include_str!("../schema/plan-output.schema.json");
+const VERSIONS_INPUT_SCHEMA: &str = include_str!("../schema/versions-input.schema.json");
+const VERSIONS_OUTPUT_SCHEMA: &str = include_str!("../schema/versions-output.schema.json");
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PlanInput {
+    module: Option<String>,
+    tag: Option<String>,
+    group: Option<String>,
+    host: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VersionsInput {
+    group: Option<String>,
+    host: Option<String>,
+    module: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlanTargetPreview {
+    alias: String,
+    platform: String,
+    groups: Vec<String>,
+    consumer: ConsumerKind,
+    pinned: bool,
+    eligible: bool,
+    reason: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct PlanOutput {
+    schema_version: u32,
+    product: &'static str,
+    module: &'static str,
+    revision: &'static str,
+    build_commit: &'static str,
+    configured: bool,
+    action: &'static str,
+    requested_module: Option<String>,
+    requested_tag: Option<String>,
+    targets: Vec<PlanTargetPreview>,
+    prerequisites: Prerequisites,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct VersionTargetSummary {
+    alias: String,
+    platform: String,
+    groups: Vec<String>,
+    consumer: ConsumerKind,
+    active_receipt: Option<String>,
+    active_commit: Option<String>,
+    state: String,
+}
+
+#[derive(Debug, Serialize)]
+struct VersionsCounts {
+    total: usize,
+    installed: usize,
+    uninstalled: usize,
+    unknown: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct VersionsOutput {
+    schema_version: u32,
+    product: &'static str,
+    module: &'static str,
+    revision: &'static str,
+    build_commit: &'static str,
+    configured: bool,
+    targets: Vec<VersionTargetSummary>,
+    summary: VersionsCounts,
+}
+
+fn parse_schema_object(raw: &str) -> Arc<Map<String, Value>> {
+    let value: Value = serde_json::from_str(raw).expect("embedded schema must be valid JSON");
+    let map = value
+        .as_object()
+        .expect("embedded schema must be a JSON object")
+        .clone();
+    Arc::new(map)
+}
+
+fn read_only_annotations() -> ToolAnnotations {
+    ToolAnnotations::new()
+        .read_only(true)
+        .destructive(false)
+        .idempotent(true)
+        .open_world(false)
+}
+
+#[derive(Clone)]
+pub struct DeployServer {
+    config_path: Option<PathBuf>,
+    pins_path: Option<PathBuf>,
+}
+
+impl DeployServer {
+    pub fn new(config_path: Option<PathBuf>, pins_path: Option<PathBuf>) -> Self {
+        Self {
+            config_path,
+            pins_path,
+        }
+    }
+
+    fn tools(&self) -> Vec<Tool> {
+        let mut plan_tool = Tool::new(
+            "deploy.plan",
+            "Read a sanitized deployment plan preview without contacting remote hosts or modifying state.",
+            parse_schema_object(PLAN_INPUT_SCHEMA),
+        );
+        plan_tool.output_schema = Some(parse_schema_object(PLAN_OUTPUT_SCHEMA));
+        plan_tool.annotations = Some(read_only_annotations());
+
+        let mut versions_tool = Tool::new(
+            "deploy.versions",
+            "Read configured deployment targets and local installed version summaries without modifying state.",
+            parse_schema_object(VERSIONS_INPUT_SCHEMA),
+        );
+        versions_tool.output_schema = Some(parse_schema_object(VERSIONS_OUTPUT_SCHEMA));
+        versions_tool.annotations = Some(read_only_annotations());
+
+        vec![plan_tool, versions_tool]
+    }
+}
+
+impl ServerHandler for DeployServer {
+    fn get_info(&self) -> ServerConfig {
+        ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
+            .with_server_info(Implementation::new("joons-deploy", REVISION).with_title(MODULE))
+    }
+
+    async fn list_tools(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListToolsResult, ErrorData> {
+        Ok(ListToolsResult::with_all_items(self.tools()))
+    }
+
+    async fn call_tool(
+        &self,
+        request: CallToolRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<CallToolResponse, ErrorData> {
+        let args_value = Value::Object(request.arguments.unwrap_or_default());
+
+        match request.name.as_ref() {
+            "deploy.plan" => {
+                let input: PlanInput = serde_json::from_value(args_value).map_err(|e| {
+                    ErrorData::invalid_params(format!("invalid deploy.plan arguments: {e}"), None)
+                })?;
+
+                let cfg = load_config(self.config_path.as_deref()).map_err(|_| {
+                    ErrorData::internal_error(
+                        "Deployment configuration unavailable or invalid",
+                        None,
+                    )
+                })?;
+                let pins = load_pins(self.pins_path.as_deref()).ok().flatten();
+                let prereqs = check_prerequisites();
+
+                let mut warnings = Vec::new();
+                let mut targets = Vec::new();
+                let configured = cfg.is_some();
+
+                if let Some(cfg) = cfg {
+                    let selected = cfg
+                        .select_targets(input.host.as_deref(), input.group.as_deref(), false)
+                        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+
+                    let release_pin = match (&pins, &input.module, &input.tag) {
+                        (Some(p), Some(m), Some(t)) => p.find_release(m, t).ok(),
+                        _ => None,
+                    };
+
+                    if input.module.is_some() && input.tag.is_some() && release_pin.is_none() {
+                        warnings.push("Requested module/tag is not present in the independent trusted pins catalog".into());
+                    }
+
+                    for t in selected {
+                        let module_approved = input
+                            .module
+                            .as_deref()
+                            .is_none_or(|m| t.approved_modules.iter().any(|x| x == m));
+                        let pinned =
+                            release_pin.is_some_and(|r| r.platforms.contains_key(&t.platform));
+                        let consumer_ok =
+                            !(t.consumer == ConsumerKind::WebBridge && t.consumer_hook.is_none());
+
+                        let (eligible, reason) = if !module_approved {
+                            (false, Some("module not approved for target".into()))
+                        } else if !consumer_ok {
+                            (false, Some("web_bridge target lacks consumer_hook".into()))
+                        } else if input.module.is_some() && input.tag.is_some() && !pinned {
+                            (false, Some("no trusted pin for target platform".into()))
+                        } else {
+                            (true, None)
+                        };
+
+                        targets.push(PlanTargetPreview {
+                            alias: t.alias.clone(),
+                            platform: t.platform.clone(),
+                            groups: t.groups.clone(),
+                            consumer: t.consumer,
+                            pinned,
+                            eligible,
+                            reason,
+                        });
+                    }
+                } else {
+                    warnings.push(
+                        "No local joons-deploy.toml configured; returning empty preview".into(),
+                    );
+                }
+
+                let output = PlanOutput {
+                    schema_version: SCHEMA_VERSION,
+                    product: PRODUCT,
+                    module: MODULE,
+                    revision: REVISION,
+                    build_commit: BUILD_COMMIT,
+                    configured,
+                    action: "preview",
+                    requested_module: input.module,
+                    requested_tag: input.tag,
+                    targets,
+                    prerequisites: prereqs,
+                    warnings,
+                };
+                let value = serde_json::to_value(output)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(value).into())
+            }
+            "deploy.versions" => {
+                let input: VersionsInput = serde_json::from_value(args_value).map_err(|e| {
+                    ErrorData::invalid_params(
+                        format!("invalid deploy.versions arguments: {e}"),
+                        None,
+                    )
+                })?;
+
+                let cfg = load_config(self.config_path.as_deref()).map_err(|_| {
+                    ErrorData::internal_error(
+                        "Deployment configuration unavailable or invalid",
+                        None,
+                    )
+                })?;
+
+                let mut targets = Vec::new();
+                let mut installed = 0usize;
+                let mut uninstalled = 0usize;
+                let mut unknown = 0usize;
+                let configured = cfg.is_some();
+
+                if let Some(cfg) = cfg {
+                    let selected = cfg
+                        .select_targets(input.host.as_deref(), input.group.as_deref(), false)
+                        .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
+
+                    for t in selected {
+                        if let Some(m) = input.module.as_deref()
+                            && !t.approved_modules.iter().any(|x| x == m)
+                        {
+                            continue;
+                        }
+                        // MCP never performs remote network probes by default.
+                        let (active_receipt, active_commit, state) = match t.transport {
+                            TransportKind::Local => {
+                                let info =
+                                    inspect_local_version(std::path::Path::new(&t.install_root));
+                                (info.active_receipt, info.active_commit, info.state)
+                            }
+                            TransportKind::Ssh => (None, None, "remote_unprobed".into()),
+                        };
+                        match state.as_str() {
+                            "installed" => installed += 1,
+                            "uninstalled" => uninstalled += 1,
+                            _ => unknown += 1,
+                        }
+                        targets.push(VersionTargetSummary {
+                            alias: t.alias.clone(),
+                            platform: t.platform.clone(),
+                            groups: t.groups.clone(),
+                            consumer: t.consumer,
+                            active_receipt,
+                            active_commit,
+                            state,
+                        });
+                    }
+                }
+
+                let output = VersionsOutput {
+                    schema_version: SCHEMA_VERSION,
+                    product: PRODUCT,
+                    module: MODULE,
+                    revision: REVISION,
+                    build_commit: BUILD_COMMIT,
+                    configured,
+                    summary: VersionsCounts {
+                        total: targets.len(),
+                        installed,
+                        uninstalled,
+                        unknown,
+                    },
+                    targets,
+                };
+                let value = serde_json::to_value(output)
+                    .map_err(|e| ErrorData::internal_error(e.to_string(), None))?;
+                Ok(CallToolResult::structured(value).into())
+            }
+            other => Err(ErrorData::invalid_params(
+                format!("unknown tool '{other}'"),
+                None,
+            )),
+        }
+    }
+}
+
+pub async fn serve_stdio(
+    config_path: Option<PathBuf>,
+    pins_path: Option<PathBuf>,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let server = DeployServer::new(config_path, pins_path);
+    server.serve(stdio()).await?.waiting().await?;
+    Ok(())
+}

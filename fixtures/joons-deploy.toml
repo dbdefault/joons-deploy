@@ -1,0 +1,34 @@
+# Synthetic JOONS Deploy 261218 inventory fixture (no private hosts or secrets)
+schema_version = 1
+
+[defaults]
+connect_timeout_secs = 10
+command_timeout_secs = 60
+plan_ttl_secs = 900
+retain_healthy_slots = 2
+
+[[targets]]
+alias = "lab-linux-a"
+groups = ["lab", "linux"]
+transport = "ssh"
+ssh_alias = "example-lab-linux-a"
+platform = "linux-x86_64"
+approved_modules = ["joons-check", "joons-release", "joons-developer"]
+install_root = "/var/tmp/joons-lab/modules/joons-check"
+staging_root = "/var/tmp/joons-lab/staging"
+release_bin = "/var/tmp/joons-lab/bin/joons-release"
+deploy_bin = "/var/tmp/joons-lab/bin/joons-deploy"
+consumer = "stdio"
+
+[[targets]]
+alias = "lab-win-a"
+groups = ["lab", "windows"]
+transport = "ssh"
+ssh_alias = "example-lab-win-a"
+platform = "windows-x86_64"
+approved_modules = ["joons-check"]
+install_root = "C:\\ProgramData\\joons-lab\\modules\\joons-check"
+staging_root = "C:\\ProgramData\\joons-lab\\staging"
+release_bin = "C:\\ProgramData\\joons-lab\\bin\\joons-release.exe"
+deploy_bin = "C:\\ProgramData\\joons-lab\\bin\\joons-deploy.exe"
+consumer = "stdio"

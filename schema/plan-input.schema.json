@@ -1,0 +1,31 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "JOONS 3.0 deploy.plan input",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "module": {
+      "type": "string",
+      "pattern": "^joons-[a-z0-9-]+$",
+      "description": "Optional approved module identifier to preview."
+    },
+    "tag": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 128,
+      "description": "Optional release tag pinned in the trusted pins catalog."
+    },
+    "group": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional logical group alias from the local inventory."
+    },
+    "host": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64,
+      "description": "Optional logical host alias from the local inventory."
+    }
+  }
+}
