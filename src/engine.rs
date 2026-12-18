@@ -216,7 +216,7 @@ pub async fn execute_plan(
         });
     }
 
-    let exit_code = compute_report_exit_code(&results);
+    let exit_code = compute_report_exit_code(plan.action, &results);
     Ok(DeployReport {
         schema_version: SCHEMA_VERSION,
         product: PRODUCT.into(),
@@ -234,11 +234,12 @@ pub async fn execute_plan(
     })
 }
 
-fn compute_report_exit_code(results: &[TargetReportEntry]) -> i32 {
+pub fn compute_report_exit_code(action: PlanAction, results: &[TargetReportEntry]) -> i32 {
     let mut has_pending = false;
     for r in results {
         match r.status.as_str() {
             "verified" | "unchanged" => {}
+            "rolled_back" if action == PlanAction::Rollback && r.error_code.is_none() => {}
             "pending_unreachable" => has_pending = true,
             _ => return 1,
         }

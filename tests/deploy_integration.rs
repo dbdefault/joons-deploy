@@ -553,3 +553,74 @@ async fn concurrent_lock_and_three_target_canary_halt_leave_third_untouched() {
     .unwrap_err();
     assert!(matches!(web_err, DeployError::UnsupportedConsumer(_)));
 }
+
+#[test]
+fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
+    use joons_deploy::engine::{TargetReportEntry, compute_report_exit_code};
+
+    let make_entry = |status: &str, error_code: Option<&str>| TargetReportEntry {
+        alias: "lab-linux-a".into(),
+        platform: "linux-x86_64".into(),
+        status: status.into(),
+        phase: "complete".into(),
+        error_code: error_code.map(str::to_owned),
+        previous_receipt: Some("a".repeat(64)),
+        requested_receipt: "b".repeat(64),
+        observed_build: Some("4c9a698b507feb2f54e3ee802e46389f13a01e40".into()),
+        installed_state: "installed".into(),
+        live_state: "activated".into(),
+        catalog_synced: None,
+        probe_result: None,
+        rollback_result: Some("rolled_back".into()),
+        cleanup_candidates: vec![],
+        elapsed_ms: 10,
+        timestamp_utc: "2026-12-18T12:00:00Z".into(),
+    };
+
+    // Normal apply verified -> 0
+    assert_eq!(
+        compute_report_exit_code(PlanAction::Apply, &[make_entry("verified", None)]),
+        0
+    );
+    // Manual rollback succeeded cleanly -> 0
+    assert_eq!(
+        compute_report_exit_code(PlanAction::Rollback, &[make_entry("rolled_back", None)]),
+        0
+    );
+    // Auto rollback after failed apply -> 1
+    assert_eq!(
+        compute_report_exit_code(
+            PlanAction::Apply,
+            &[make_entry("rolled_back", Some("PROBE_FAILED"))]
+        ),
+        1
+    );
+    // Auto rollback after failed retry -> 1
+    assert_eq!(
+        compute_report_exit_code(PlanAction::Retry, &[make_entry("rolled_back", None)]),
+        1
+    );
+    // Manual rollback with error or rollback_failed -> 1
+    assert_eq!(
+        compute_report_exit_code(
+            PlanAction::Rollback,
+            &[make_entry("rolled_back", Some("PROBE_FAILED"))]
+        ),
+        1
+    );
+    assert_eq!(
+        compute_report_exit_code(
+            PlanAction::Rollback,
+            &[make_entry("rollback_failed", Some("ROLLBACK_FAILED"))]
+        ),
+        1
+    );
+    // Pending unreachable only -> 3
+    assert_eq!(
+        compute_report_exit_code(
+            PlanAction::Apply,
+            &[make_entry("pending_unreachable", Some("UNREACHABLE"))]
+        ),
+        3
+    );
+}
