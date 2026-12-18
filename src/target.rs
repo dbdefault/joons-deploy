@@ -1,5 +1,6 @@
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
+use std::io::{ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -7,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::archive::{extract_and_verify_archive, sha256_file};
-use crate::config::{ConsumerKind, ServiceRef, current_platform};
+use crate::config::{ConsumerKind, ServiceRef, current_platform, is_valid_run_id, is_valid_sha256};
 use crate::error::{DeployError, DeployResult};
-use crate::plan::{format_utc, now_utc};
+use crate::manifest::load_verified_slot_manifest;
+use crate::plan::{compute_target_exec_binding_sha256, format_utc, now_utc};
 use crate::probe::{ProbeResult, probe_launcher};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -19,8 +21,14 @@ pub enum TargetRequest {
     Versions {
         install_root: String,
     },
+    PrepareRun {
+        run_id: String,
+        staging_root: String,
+    },
     Apply {
         run_id: String,
+        plan_sha256: String,
+        expected_exec_binding_sha256: String,
         module: String,
         repository: String,
         commit: String,
@@ -36,6 +44,7 @@ pub enum TargetRequest {
         install_root: String,
         staging_root: String,
         release_bin: String,
+        launcher_dir: Option<String>,
         lock_dir: Option<String>,
         consumer: ConsumerKind,
         service: Option<ServiceRef>,
@@ -45,11 +54,16 @@ pub enum TargetRequest {
     },
     Rollback {
         run_id: String,
+        plan_sha256: String,
+        expected_exec_binding_sha256: String,
         module: String,
+        expected_platform: String,
         target_receipt: String,
         expected_previous_receipt: Option<String>,
         install_root: String,
+        staging_root: String,
         release_bin: String,
+        launcher_dir: Option<String>,
         lock_dir: Option<String>,
         consumer: ConsumerKind,
         service: Option<ServiceRef>,
@@ -74,6 +88,8 @@ pub struct TargetResponse {
     pub probe_result: Option<ProbeResult>,
     pub rollback_result: Option<String>,
     pub cleanup_candidates: Vec<String>,
+    #[serde(default)]
+    pub cleanup_error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -127,10 +143,51 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
                 probe_result: None,
                 rollback_result: None,
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
+            }
+        }
+        TargetRequest::PrepareRun {
+            run_id,
+            staging_root,
+        } => {
+            if !is_valid_run_id(&run_id) {
+                return error_response(
+                    DeployError::Input(format!("invalid run_id '{run_id}'")),
+                    "prepare_run",
+                    None,
+                    None,
+                    "unknown",
+                    "unknown",
+                );
+            }
+            let upload_dir = PathBuf::from(&staging_root)
+                .join("runs")
+                .join(&run_id)
+                .join("upload");
+            if let Err(e) = create_private_dir(&upload_dir) {
+                return error_response(e, "prepare_run", None, None, "unknown", "unknown");
+            }
+            TargetResponse {
+                status: "verified".into(),
+                phase: "prepare_run".into(),
+                error_code: None,
+                detail: Some(upload_dir.to_string_lossy().into_owned()),
+                previous_receipt: None,
+                active_receipt: None,
+                observed_build: None,
+                installed_state: "unchanged".into(),
+                live_state: "unchanged".into(),
+                catalog_synced: None,
+                probe_result: None,
+                rollback_result: None,
+                cleanup_candidates: Vec::new(),
+                cleanup_error: None,
             }
         }
         TargetRequest::Apply {
             run_id,
+            plan_sha256,
+            expected_exec_binding_sha256,
             module,
             repository,
             commit,
@@ -146,6 +203,7 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
             install_root,
             staging_root,
             release_bin,
+            launcher_dir,
             lock_dir,
             consumer,
             service,
@@ -155,6 +213,8 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
         } => {
             execute_apply(ApplyParams {
                 run_id,
+                plan_sha256,
+                expected_exec_binding_sha256,
                 module,
                 repository,
                 commit,
@@ -167,9 +227,14 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
                 minisign_pubkey,
                 min_glibc,
                 expected_previous_receipt,
+                install_root_raw: install_root.clone(),
                 install_root: PathBuf::from(install_root),
+                staging_root_raw: staging_root.clone(),
                 staging_root: PathBuf::from(staging_root),
+                release_bin_raw: release_bin.clone(),
                 release_bin: PathBuf::from(release_bin),
+                launcher_dir_raw: launcher_dir,
+                lock_dir_raw: lock_dir.clone(),
                 lock_dir: lock_dir.map(PathBuf::from),
                 consumer,
                 service,
@@ -181,11 +246,16 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
         }
         TargetRequest::Rollback {
             run_id,
+            plan_sha256,
+            expected_exec_binding_sha256,
             module,
+            expected_platform,
             target_receipt,
             expected_previous_receipt,
             install_root,
+            staging_root,
             release_bin,
+            launcher_dir,
             lock_dir,
             consumer,
             service,
@@ -195,11 +265,20 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
         } => {
             execute_rollback(RollbackParams {
                 run_id,
+                plan_sha256,
+                expected_exec_binding_sha256,
                 module,
+                expected_platform,
                 target_receipt,
                 expected_previous_receipt,
+                install_root_raw: install_root.clone(),
                 install_root: PathBuf::from(install_root),
+                staging_root_raw: staging_root.clone(),
+                staging_root: PathBuf::from(staging_root),
+                release_bin_raw: release_bin.clone(),
                 release_bin: PathBuf::from(release_bin),
+                launcher_dir_raw: launcher_dir,
+                lock_dir_raw: lock_dir.clone(),
                 lock_dir: lock_dir.map(PathBuf::from),
                 consumer,
                 service,
@@ -214,6 +293,8 @@ pub async fn execute_target_request(req: TargetRequest) -> TargetResponse {
 
 struct ApplyParams {
     run_id: String,
+    plan_sha256: String,
+    expected_exec_binding_sha256: String,
     module: String,
     repository: String,
     commit: String,
@@ -226,9 +307,14 @@ struct ApplyParams {
     minisign_pubkey: Option<String>,
     min_glibc: Option<String>,
     expected_previous_receipt: Option<String>,
+    install_root_raw: String,
     install_root: PathBuf,
+    staging_root_raw: String,
     staging_root: PathBuf,
+    release_bin_raw: String,
     release_bin: PathBuf,
+    launcher_dir_raw: Option<String>,
+    lock_dir_raw: Option<String>,
     lock_dir: Option<PathBuf>,
     consumer: ConsumerKind,
     service: Option<ServiceRef>,
@@ -239,11 +325,20 @@ struct ApplyParams {
 
 struct RollbackParams {
     run_id: String,
+    plan_sha256: String,
+    expected_exec_binding_sha256: String,
     module: String,
+    expected_platform: String,
     target_receipt: String,
     expected_previous_receipt: Option<String>,
+    install_root_raw: String,
     install_root: PathBuf,
+    staging_root_raw: String,
+    staging_root: PathBuf,
+    release_bin_raw: String,
     release_bin: PathBuf,
+    launcher_dir_raw: Option<String>,
+    lock_dir_raw: Option<String>,
     lock_dir: Option<PathBuf>,
     consumer: ConsumerKind,
     service: Option<ServiceRef>,
@@ -252,8 +347,18 @@ struct RollbackParams {
     command_timeout_secs: u64,
 }
 
+fn create_private_dir(dir: &Path) -> DeployResult<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
 fn acquire_host_lock(lock_dir: &Path) -> DeployResult<File> {
-    fs::create_dir_all(lock_dir)
+    create_private_dir(lock_dir)
         .map_err(|_| DeployError::PrivilegeError("cannot create host lock directory".into()))?;
     let lock_path = lock_dir.join("deploy-host.lock");
     let file = OpenOptions::new()
@@ -267,6 +372,81 @@ fn acquire_host_lock(lock_dir: &Path) -> DeployResult<File> {
         DeployError::TargetLocked("another deployment holds deploy-host.lock".into())
     })?;
     Ok(file)
+}
+
+/// Durable target-side plan deduplication under `deploy-host.lock`.
+/// Prevents a second coordinator from replaying the same approved plan digest on this host.
+fn claim_target_plan_under_lock(
+    lock_dir: &Path,
+    plan_sha256: &str,
+    run_id: &str,
+) -> DeployResult<PathBuf> {
+    if !is_valid_sha256(plan_sha256) {
+        return Err(DeployError::Input(
+            "invalid plan_sha256 in target request".into(),
+        ));
+    }
+    let dir = lock_dir.join("consumed-plans");
+    create_private_dir(&dir)?;
+    let path = dir.join(format!("{plan_sha256}.json"));
+    let mut f = match OpenOptions::new().write(true).create_new(true).open(&path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+            return Err(DeployError::PlanReplayed(format!(
+                "plan digest {plan_sha256} was already consumed on this target"
+            )));
+        }
+        Err(e) => return Err(DeployError::Io(e)),
+    };
+    let doc = serde_json::json!({
+        "plan_sha256": plan_sha256,
+        "run_id": run_id,
+        "status": "in_progress",
+        "started_at_utc": format_utc(now_utc()),
+    });
+    f.write_all(&serde_json::to_vec_pretty(&doc).unwrap_or_default())?;
+    f.sync_all()?;
+    Ok(path)
+}
+
+fn update_target_plan_claim(claim_path: &Path, plan_sha256: &str, run_id: &str, status: &str) {
+    let doc = serde_json::json!({
+        "plan_sha256": plan_sha256,
+        "run_id": run_id,
+        "status": status,
+        "completed_at_utc": format_utc(now_utc()),
+    });
+    let tmp = claim_path.with_extension("json.tmp");
+    if let Ok(mut f) = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp)
+    {
+        let _ = f.write_all(&serde_json::to_vec_pretty(&doc).unwrap_or_default());
+        let _ = f.sync_all();
+        drop(f);
+        let _ = fs::rename(&tmp, claim_path);
+    }
+}
+
+/// Removes ONLY this run's private staging directory (`<staging_root>/runs/<validated_run_id>`).
+/// Never deletes arbitrary paths from incoming JSON, active/rollback slots, or `intent.json`.
+/// Returns `Some(error_message)` if cleanup fails, without altering deployment status.
+pub fn cleanup_run_staging(staging_root: &Path, run_id: &str) -> Option<String> {
+    if !is_valid_run_id(run_id) {
+        return Some(format!(
+            "refused cleanup: invalid run_id '{run_id}' outside safe run directory pattern"
+        ));
+    }
+    let run_dir = staging_root.join("runs").join(run_id);
+    if !run_dir.exists() {
+        return None;
+    }
+    if let Err(e) = fs::remove_dir_all(&run_dir) {
+        return Some(format!("failed to remove temporary run staging dir: {e}"));
+    }
+    None
 }
 
 fn check_glibc_requirement(min_glibc: Option<&str>) -> DeployResult<()> {
@@ -428,7 +608,7 @@ fn persist_intent(
     receipt: &str,
     prev: Option<&str>,
 ) -> DeployResult<()> {
-    fs::create_dir_all(staging_root)?;
+    create_private_dir(staging_root)?;
     let intent = serde_json::json!({
         "run_id": run_id,
         "requested_receipt": receipt,
@@ -540,10 +720,22 @@ fn error_response(
         probe_result: None,
         rollback_result: None,
         cleanup_candidates: Vec::new(),
+        cleanup_error: None,
     }
 }
 
 async fn execute_apply(p: ApplyParams) -> TargetResponse {
+    if !is_valid_run_id(&p.run_id) {
+        return error_response(
+            DeployError::Input(format!("invalid run_id '{}'", p.run_id)),
+            "preflight",
+            None,
+            None,
+            "unknown",
+            "unknown",
+        );
+    }
+
     // 1. Platform & glibc check
     let actual_plat = current_platform();
     if actual_plat != p.expected_platform {
@@ -584,9 +776,45 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         Err(e) => return error_response(e, "lock", None, None, "unknown", "unknown"),
     };
 
-    // 4. Inspect current state under lock and check staleness
+    // 4. Verify target-side execution binding under the host lock before switching
+    let actual_exec_binding = compute_target_exec_binding_sha256(
+        &p.expected_platform,
+        &p.module,
+        &p.install_root_raw,
+        &p.staging_root_raw,
+        p.lock_dir_raw.as_deref(),
+        &p.release_bin_raw,
+        p.launcher_dir_raw.as_deref(),
+        p.consumer,
+        p.service.as_ref(),
+        p.consumer_hook.as_deref(),
+        p.retain_healthy_slots,
+        false,
+    );
+    if actual_exec_binding != p.expected_exec_binding_sha256 {
+        return error_response(
+            DeployError::TargetChanged(
+                "target execution parameters drifted from approved plan binding".into(),
+            ),
+            "preflight",
+            None,
+            None,
+            "unchanged",
+            "unchanged",
+        );
+    }
+
+    // 5. Target-side durable plan deduplication across coordinators under host lock
+    let target_claim_path = match claim_target_plan_under_lock(&lock_dir, &p.plan_sha256, &p.run_id)
+    {
+        Ok(path) => path,
+        Err(e) => return error_response(e, "dedup", None, None, "unchanged", "unchanged"),
+    };
+
+    // 6. Inspect current state under lock and check staleness
     let current = inspect_local_version(&p.install_root);
     if p.expected_previous_receipt != current.active_receipt {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             DeployError::StaleTargetState(format!(
                 "expected previous receipt {:?}, found {:?}",
@@ -600,19 +828,35 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         );
     }
 
-    // 5. No-op repeat check: if already active, verify live consumer before returning unchanged
+    // 7. No-op repeat check: if already active, verify manifest & live consumer before returning unchanged
     if current.active_receipt.as_deref() == Some(p.receipt_sha256.as_str()) {
+        let slot_dir = p.install_root.join(&p.receipt_sha256);
         let launcher = find_existing_launcher(&p.install_root);
-        let exe_path = p.install_root.join(&p.receipt_sha256).join(format!(
-            "{}{}",
-            p.module,
-            std::env::consts::EXE_SUFFIX
-        ));
+        let exe_path = slot_dir.join(format!("{}{}", p.module, std::env::consts::EXE_SUFFIX));
         if let Some(l) = launcher {
+            let slot_manifest = match load_verified_slot_manifest(&slot_dir) {
+                Ok(m) => m,
+                Err(e) => {
+                    update_target_plan_claim(
+                        &target_claim_path,
+                        &p.plan_sha256,
+                        &p.run_id,
+                        "failed",
+                    );
+                    return error_response(
+                        e,
+                        "verify_live",
+                        current.active_receipt.clone(),
+                        current.active_receipt,
+                        "installed",
+                        "failed",
+                    );
+                }
+            };
             match probe_launcher(
                 &l,
                 &p.install_root,
-                &p.module,
+                &slot_manifest,
                 Some(&p.commit),
                 Some(&exe_path),
                 p.command_timeout_secs,
@@ -624,6 +868,13 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
                         &p.install_root,
                         current.active_receipt.as_deref(),
                         p.retain_healthy_slots,
+                    );
+                    let cleanup_error = cleanup_run_staging(&p.staging_root, &p.run_id);
+                    update_target_plan_claim(
+                        &target_claim_path,
+                        &p.plan_sha256,
+                        &p.run_id,
+                        "unchanged",
                     );
                     return TargetResponse {
                         status: "unchanged".into(),
@@ -639,9 +890,16 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
                         probe_result: Some(pr),
                         rollback_result: None,
                         cleanup_candidates: cleanup,
+                        cleanup_error,
                     };
                 }
                 Err(e) => {
+                    update_target_plan_claim(
+                        &target_claim_path,
+                        &p.plan_sha256,
+                        &p.run_id,
+                        "failed",
+                    );
                     return error_response(
                         e,
                         "verify_live",
@@ -655,11 +913,12 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         }
     }
 
-    // 6. Verify archive & extract into per-run private staging dir
-    let run_stage = p.staging_root.join(&p.run_id);
-    if let Err(e) = fs::create_dir_all(&run_stage) {
+    // 8. Verify archive & extract into per-run private staging dir (`runs/<run_id>/unpack`)
+    let run_unpack = p.staging_root.join("runs").join(&p.run_id).join("unpack");
+    if let Err(e) = create_private_dir(&run_unpack) {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
-            DeployError::Io(e),
+            e,
             "stage",
             current.active_receipt.clone(),
             current.active_receipt,
@@ -668,9 +927,9 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         );
     }
 
-    let extract_res = extract_and_verify_archive(
+    let verified_pkg = match extract_and_verify_archive(
         &p.archive_path,
-        &run_stage,
+        &run_unpack,
         &p.archive_sha256,
         &p.receipt_sha256,
         &p.repository,
@@ -679,22 +938,25 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         p.signature_required,
         p.signature_path.as_deref(),
         p.minisign_pubkey.as_deref(),
-    );
-    if let Err(e) = extract_res {
-        let _ = fs::remove_dir_all(&run_stage);
-        return error_response(
-            e,
-            "verify_archive",
-            current.active_receipt.clone(),
-            current.active_receipt,
-            &current.state,
-            "unchanged",
-        );
-    }
+    ) {
+        Ok(pkg) => pkg,
+        Err(e) => {
+            // Preserve run dir as evidence on verification failure.
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
+            return error_response(
+                e,
+                "verify_archive",
+                current.active_receipt.clone(),
+                current.active_receipt,
+                &current.state,
+                "unchanged",
+            );
+        }
+    };
 
-    // 7. Invoke trusted `joons-release verify`
-    if let Err(e) = run_release_verify(&p.release_bin, &run_stage, &p.receipt_sha256) {
-        let _ = fs::remove_dir_all(&run_stage);
+    // 9. Invoke trusted `joons-release verify`
+    if let Err(e) = run_release_verify(&p.release_bin, &run_unpack, &p.receipt_sha256) {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             e,
             "release_verify",
@@ -705,14 +967,14 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         );
     }
 
-    // 8. Persist intent before switch
+    // 10. Persist intent before switch (outside `runs/<run_id>`, always preserved)
     if let Err(e) = persist_intent(
         &p.staging_root,
         &p.run_id,
         &p.receipt_sha256,
         current.active_receipt.as_deref(),
     ) {
-        let _ = fs::remove_dir_all(&run_stage);
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             e,
             "intent",
@@ -723,16 +985,16 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         );
     }
 
-    // 9. Invoke trusted `joons-release apply`
+    // 11. Invoke trusted `joons-release apply`
     let apply_out = match run_release_apply(
         &p.release_bin,
-        &run_stage,
+        &run_unpack,
         &p.install_root,
         &p.receipt_sha256,
     ) {
         Ok(v) => v,
         Err(e) => {
-            let _ = fs::remove_dir_all(&run_stage);
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
             let after = inspect_local_version(&p.install_root);
             return error_response(
                 e,
@@ -744,12 +1006,11 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
             );
         }
     };
-    let _ = fs::remove_dir_all(&run_stage);
 
     let launcher = extract_launcher_path(&apply_out, &p.module)
         .or_else(|| find_existing_launcher(&p.install_root));
 
-    // 10. Consumer activation + external live MCP probe
+    // 12. Consumer activation + external live MCP probe using verified manifest
     let activation_and_probe = async {
         let launcher_path = launcher.as_deref().ok_or_else(|| {
             DeployError::ProbeFailed("launcher path missing from apply output".into())
@@ -769,7 +1030,7 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         let pr = probe_launcher(
             launcher_path,
             &p.install_root,
-            &p.module,
+            &verified_pkg.manifest,
             Some(&p.commit),
             Some(&exe_path),
             p.command_timeout_secs,
@@ -786,6 +1047,8 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
                 Some(&p.receipt_sha256),
                 p.retain_healthy_slots,
             );
+            let cleanup_error = cleanup_run_staging(&p.staging_root, &p.run_id);
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "verified");
             TargetResponse {
                 status: "verified".into(),
                 phase: "complete".into(),
@@ -800,11 +1063,12 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
                 probe_result: Some(pr),
                 rollback_result: None,
                 cleanup_candidates: cleanup,
+                cleanup_error,
             }
         }
         Err(probe_err) => {
             // Automatic recovery on external verification failure
-            attempt_post_failure_recovery(
+            let mut rec = attempt_post_failure_recovery(
                 &p.release_bin,
                 &p.install_root,
                 &p.module,
@@ -816,7 +1080,12 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
                 p.command_timeout_secs,
                 probe_err,
             )
-            .await
+            .await;
+            if rec.status == "rolled_back" {
+                rec.cleanup_error = cleanup_run_staging(&p.staging_root, &p.run_id);
+            }
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, &rec.status);
+            rec
         }
     }
 }
@@ -851,6 +1120,7 @@ async fn attempt_post_failure_recovery(
             probe_result: None,
             rollback_result: Some("not_applicable_first_install".into()),
             cleanup_candidates: Vec::new(),
+            cleanup_error: None,
         };
     };
 
@@ -870,8 +1140,31 @@ async fn attempt_post_failure_recovery(
             probe_result: None,
             rollback_result: Some("rollback_failed".into()),
             cleanup_candidates: Vec::new(),
+            cleanup_error: None,
         };
     }
+
+    let prev_manifest = match load_verified_slot_manifest(&prev_slot) {
+        Ok(m) => m,
+        Err(_) => {
+            return TargetResponse {
+                status: "rollback_failed".into(),
+                phase: "recover".into(),
+                error_code: Some("ROLLBACK_FAILED".into()),
+                detail: Some("previous slot manifest failed receipt verification".into()),
+                previous_receipt: Some(prev_pin.to_owned()),
+                active_receipt: inspect_local_version(install_root).active_receipt,
+                observed_build: None,
+                installed_state: "unknown".into(),
+                live_state: "failed".into(),
+                catalog_synced: None,
+                probe_result: None,
+                rollback_result: Some("rollback_failed".into()),
+                cleanup_candidates: Vec::new(),
+                cleanup_error: None,
+            };
+        }
+    };
 
     let prev_commit = fs::read(prev_slot.join("receipt.json"))
         .ok()
@@ -888,7 +1181,7 @@ async fn attempt_post_failure_recovery(
                 if let Ok(pr) = probe_launcher(
                     &l,
                     install_root,
-                    module,
+                    &prev_manifest,
                     prev_commit.as_deref(),
                     Some(&exe_path),
                     command_timeout_secs,
@@ -913,6 +1206,7 @@ async fn attempt_post_failure_recovery(
                         probe_result: Some(pr),
                         rollback_result: Some("rolled_back".into()),
                         cleanup_candidates: cleanup,
+                        cleanup_error: None,
                     };
                 }
             }
@@ -930,6 +1224,7 @@ async fn attempt_post_failure_recovery(
                 probe_result: None,
                 rollback_result: Some("rollback_failed".into()),
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
             }
         }
         Err(_) => TargetResponse {
@@ -946,11 +1241,22 @@ async fn attempt_post_failure_recovery(
             probe_result: None,
             rollback_result: Some("rollback_failed".into()),
             cleanup_candidates: Vec::new(),
+            cleanup_error: None,
         },
     }
 }
 
 async fn execute_rollback(p: RollbackParams) -> TargetResponse {
+    if !is_valid_run_id(&p.run_id) {
+        return error_response(
+            DeployError::Input(format!("invalid run_id '{}'", p.run_id)),
+            "preflight",
+            None,
+            None,
+            "unknown",
+            "unknown",
+        );
+    }
     if !p.release_bin.is_file() {
         return error_response(
             DeployError::BootstrapRequired(
@@ -969,8 +1275,43 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
         Err(e) => return error_response(e, "lock", None, None, "unknown", "unknown"),
     };
 
+    // Verify target-side execution binding under host lock before switching
+    let actual_exec_binding = compute_target_exec_binding_sha256(
+        &p.expected_platform,
+        &p.module,
+        &p.install_root_raw,
+        &p.staging_root_raw,
+        p.lock_dir_raw.as_deref(),
+        &p.release_bin_raw,
+        p.launcher_dir_raw.as_deref(),
+        p.consumer,
+        p.service.as_ref(),
+        p.consumer_hook.as_deref(),
+        p.retain_healthy_slots,
+        true,
+    );
+    if actual_exec_binding != p.expected_exec_binding_sha256 {
+        return error_response(
+            DeployError::TargetChanged(
+                "target execution parameters drifted from approved rollback plan binding".into(),
+            ),
+            "preflight",
+            None,
+            None,
+            "unchanged",
+            "unchanged",
+        );
+    }
+
+    let target_claim_path = match claim_target_plan_under_lock(&lock_dir, &p.plan_sha256, &p.run_id)
+    {
+        Ok(path) => path,
+        Err(e) => return error_response(e, "dedup", None, None, "unchanged", "unchanged"),
+    };
+
     let current = inspect_local_version(&p.install_root);
     if p.expected_previous_receipt != current.active_receipt {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             DeployError::StaleTargetState(
                 "target state changed since rollback plan was created".into(),
@@ -985,6 +1326,7 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
 
     let slot_dir = p.install_root.join(&p.target_receipt);
     if !slot_dir.is_dir() {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             DeployError::RollbackFailed("requested rollback slot does not exist on target".into()),
             "rollback",
@@ -1004,6 +1346,7 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
             ))
         }
     }) {
+        update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             e,
             "rollback",
@@ -1013,6 +1356,21 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
             "unchanged",
         );
     }
+
+    let slot_manifest = match load_verified_slot_manifest(&slot_dir) {
+        Ok(m) => m,
+        Err(e) => {
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
+            return error_response(
+                e,
+                "rollback",
+                current.active_receipt.clone(),
+                current.active_receipt,
+                &current.state,
+                "unchanged",
+            );
+        }
+    };
 
     let expected_commit = fs::read(slot_dir.join("receipt.json"))
         .ok()
@@ -1036,6 +1394,12 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
                     &p.install_root,
                     &l,
                 ) {
+                    update_target_plan_claim(
+                        &target_claim_path,
+                        &p.plan_sha256,
+                        &p.run_id,
+                        "failed",
+                    );
                     return error_response(
                         e,
                         "rollback_activate",
@@ -1050,7 +1414,7 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
                 match probe_launcher(
                     &l,
                     &p.install_root,
-                    &p.module,
+                    &slot_manifest,
                     expected_commit.as_deref(),
                     Some(&exe_path),
                     p.command_timeout_secs,
@@ -1062,6 +1426,13 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
                             &p.install_root,
                             Some(&p.target_receipt),
                             p.retain_healthy_slots,
+                        );
+                        let cleanup_error = cleanup_run_staging(&p.staging_root, &p.run_id);
+                        update_target_plan_claim(
+                            &target_claim_path,
+                            &p.plan_sha256,
+                            &p.run_id,
+                            "rolled_back",
                         );
                         TargetResponse {
                             status: "rolled_back".into(),
@@ -1077,18 +1448,28 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
                             probe_result: Some(pr),
                             rollback_result: Some("rolled_back".into()),
                             cleanup_candidates: cleanup,
+                            cleanup_error,
                         }
                     }
-                    Err(e) => error_response(
-                        e,
-                        "rollback_probe",
-                        current.active_receipt,
-                        Some(p.target_receipt),
-                        "installed",
-                        "failed",
-                    ),
+                    Err(e) => {
+                        update_target_plan_claim(
+                            &target_claim_path,
+                            &p.plan_sha256,
+                            &p.run_id,
+                            "failed",
+                        );
+                        error_response(
+                            e,
+                            "rollback_probe",
+                            current.active_receipt,
+                            Some(p.target_receipt),
+                            "installed",
+                            "failed",
+                        )
+                    }
                 }
             } else {
+                update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
                 error_response(
                     DeployError::RollbackFailed("launcher missing after rollback apply".into()),
                     "rollback_probe",
@@ -1099,13 +1480,16 @@ async fn execute_rollback(p: RollbackParams) -> TargetResponse {
                 )
             }
         }
-        Err(_) => error_response(
-            DeployError::RollbackFailed("joons-release apply failed during rollback".into()),
-            "rollback",
-            current.active_receipt.clone(),
-            current.active_receipt,
-            &current.state,
-            "unchanged",
-        ),
+        Err(_) => {
+            update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
+            error_response(
+                DeployError::RollbackFailed("joons-release apply failed during rollback".into()),
+                "rollback",
+                current.active_receipt.clone(),
+                current.active_receipt,
+                &current.state,
+                "unchanged",
+            )
+        }
     }
 }

@@ -2,6 +2,7 @@ pub mod archive;
 pub mod config;
 pub mod engine;
 pub mod error;
+pub mod manifest;
 pub mod mcp;
 pub mod plan;
 pub mod probe;

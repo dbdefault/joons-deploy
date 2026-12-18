@@ -62,7 +62,7 @@ impl Default for DefaultsConfig {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ServiceRef {
     pub manager: String, // "systemd" or "winsw"
@@ -80,6 +80,16 @@ pub struct TargetConfig {
     pub transport: TransportKind,
     #[serde(default)]
     pub ssh_alias: Option<String>,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub ssh_user: Option<String>,
+    #[serde(default)]
+    pub ssh_port: Option<u16>,
+    #[serde(default)]
+    pub ssh_host_key: Option<String>,
+    #[serde(default)]
+    pub ssh_known_hosts: Option<String>,
     pub platform: String,
     pub approved_modules: Vec<String>,
     pub install_root: String,
@@ -87,6 +97,8 @@ pub struct TargetConfig {
     pub release_bin: String,
     #[serde(default)]
     pub deploy_bin: Option<String>,
+    #[serde(default)]
+    pub launcher_dir: Option<String>,
     pub consumer: ConsumerKind,
     #[serde(default)]
     pub service: Option<ServiceRef>,
@@ -176,6 +188,17 @@ pub fn is_valid_module_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+pub fn is_valid_run_id(s: &str) -> bool {
+    let Some(suffix) = s.strip_prefix("run-") else {
+        return false;
+    };
+    !suffix.is_empty()
+        && suffix.len() <= 32
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 pub fn current_platform() -> &'static str {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => "linux-x86_64",
@@ -254,6 +277,15 @@ pub fn load_pins(explicit: Option<&Path>) -> DeployResult<Option<PinsCatalog>> {
     Ok(Some(pins))
 }
 
+fn validate_safe_ssh_token(val: &str, field: &str, alias: &str) -> DeployResult<()> {
+    if val.is_empty() || val.starts_with('-') || val.chars().any(char::is_whitespace) {
+        return Err(DeployError::Config(format!(
+            "invalid {field} for target '{alias}'"
+        )));
+    }
+    Ok(())
+}
+
 impl DeployConfig {
     pub fn validate(&self) -> DeployResult<()> {
         if self.schema_version != SCHEMA_VERSION {
@@ -284,12 +316,35 @@ impl DeployConfig {
             }
             if t.transport == TransportKind::Ssh {
                 let alias = t.ssh_alias.as_deref().unwrap_or("");
-                if alias.is_empty()
-                    || alias.starts_with('-')
-                    || alias.chars().any(char::is_whitespace)
+                let host = t.ssh_host.as_deref().unwrap_or("");
+                if alias.is_empty() && host.is_empty() {
+                    return Err(DeployError::Config(format!(
+                        "SSH target '{}' requires ssh_alias or ssh_host",
+                        t.alias
+                    )));
+                }
+                if !alias.is_empty() {
+                    validate_safe_ssh_token(alias, "ssh_alias", &t.alias)?;
+                }
+                if !host.is_empty() {
+                    validate_safe_ssh_token(host, "ssh_host", &t.alias)?;
+                }
+                if let Some(u) = t.ssh_user.as_deref() {
+                    validate_safe_ssh_token(u, "ssh_user", &t.alias)?;
+                }
+                if let Some(p) = t.ssh_port
+                    && p == 0
                 {
                     return Err(DeployError::Config(format!(
-                        "invalid ssh_alias for target '{}'",
+                        "invalid ssh_port 0 for target '{}'",
+                        t.alias
+                    )));
+                }
+                if let Some(kh) = t.ssh_known_hosts.as_deref()
+                    && (kh.trim().is_empty() || kh.starts_with('-'))
+                {
+                    return Err(DeployError::Config(format!(
+                        "invalid ssh_known_hosts for target '{}'",
                         t.alias
                     )));
                 }

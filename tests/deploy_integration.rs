@@ -1,6 +1,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use flate2::Compression;
 use flate2::write::GzEncoder;
@@ -9,16 +10,54 @@ use joons_deploy::config::{
     ConsumerKind, DefaultsConfig, DeployConfig, PinsCatalog, PlatformPin, ReleasePin, TargetConfig,
     TransportKind, current_platform,
 };
-use joons_deploy::engine::execute_plan;
+use joons_deploy::engine::{TargetReportEntry, compute_report_exit_code, execute_plan};
 use joons_deploy::error::DeployError;
-use joons_deploy::plan::{PlanAction, build_apply_plan, load_and_verify_plan, save_plan};
+use joons_deploy::manifest::{ToolAccess, parse_and_validate_manifest_bytes};
+use joons_deploy::plan::{
+    PlanAction, build_apply_plan, claim_plan_atomic, compute_target_exec_binding_sha256,
+    load_and_verify_plan, save_plan,
+};
+use joons_deploy::probe::validate_catalog_against_manifest;
+use joons_deploy::target::{TargetRequest, cleanup_run_staging, execute_target_request};
 use joons_deploy::transport::classify_ssh_error;
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParams;
+use rmcp::model::{CallToolRequestParams, Tool, ToolAnnotations};
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Map, json};
 use tar::Builder;
 use tempfile::TempDir;
+
+fn make_local_target(
+    alias: &str,
+    plat: &str,
+    root: &Path,
+    stage: &Path,
+    release_bin: &Path,
+    lock_dir: Option<&Path>,
+) -> TargetConfig {
+    TargetConfig {
+        alias: alias.into(),
+        groups: vec!["lab".into()],
+        transport: TransportKind::Local,
+        ssh_alias: None,
+        ssh_host: None,
+        ssh_user: None,
+        ssh_port: None,
+        ssh_host_key: None,
+        ssh_known_hosts: None,
+        platform: plat.into(),
+        approved_modules: vec!["joons-check".into()],
+        install_root: root.to_string_lossy().into_owned(),
+        staging_root: stage.to_string_lossy().into_owned(),
+        release_bin: release_bin.to_string_lossy().into_owned(),
+        deploy_bin: None,
+        launcher_dir: None,
+        consumer: ConsumerKind::Stdio,
+        service: None,
+        consumer_hook: None,
+        lock_dir: lock_dir.map(|p| p.to_string_lossy().into_owned()),
+    }
+}
 
 #[allow(clippy::too_many_arguments)]
 fn build_synthetic_tar_gz(
@@ -37,21 +76,38 @@ fn build_synthetic_tar_gz(
     } else {
         module_id.to_owned()
     };
-    let module_json = json!({
-        "schema_version": 1,
-        "product": "JOONS 3.0",
-        "module": format!("JOONS Test 261218"),
-        "revision": "261218",
-        "repository": repo,
-        "transport": "stdio",
-        "executable": module_id,
-        "args": ["serve"],
-        "targets": ["windows-x86_64", "linux-x86_64"],
-        "tools": [
-            {"id": "deploy.plan", "category": "Deployment/Plan", "description": "Plan"},
-            {"id": "deploy.versions", "category": "Deployment/Inventory", "description": "Versions"}
-        ]
-    });
+    let module_json = match module_id {
+        "joons-check" => json!({
+            "schema_version": 1,
+            "product": "JOONS 3.0",
+            "module": "JOONS Check 261218",
+            "revision": "261218",
+            "repository": repo,
+            "transport": "stdio",
+            "executable": module_id,
+            "args": ["serve"],
+            "targets": ["windows-x86_64", "linux-x86_64"],
+            "tools": [
+                {"id": "check.list", "category": "Check/List", "description": "List"},
+                {"id": "check.status", "category": "Check/Status", "description": "Status"}
+            ]
+        }),
+        _ => json!({
+            "schema_version": 1,
+            "product": "JOONS 3.0",
+            "module": "JOONS Deploy 261218",
+            "revision": "261218",
+            "repository": repo,
+            "transport": "stdio",
+            "executable": module_id,
+            "args": ["serve"],
+            "targets": ["windows-x86_64", "linux-x86_64"],
+            "tools": [
+                {"id": "deploy.plan", "category": "Deployment/Plan", "description": "Plan"},
+                {"id": "deploy.versions", "category": "Deployment/Inventory", "description": "Versions"}
+            ]
+        }),
+    };
     let license_bytes = b"MIT License\n";
     let module_bytes = serde_json::to_vec_pretty(&module_json).unwrap();
 
@@ -159,6 +215,148 @@ async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     assert_eq!(vv["summary"]["total"], 0);
 
     client.cancel().await.unwrap();
+}
+
+#[test]
+fn common_contract_v2_gateway_manifest_and_rejection_cases() {
+    let gateway_v2 = json!({
+        "schema_version": 2,
+        "product": "JOONS 3.0",
+        "module": "JOONS Gateway 261218",
+        "revision": "261218",
+        "repository": "dbdefault/joons-gateway",
+        "transport": "stdio",
+        "executable": "joons-gateway",
+        "args": ["serve"],
+        "targets": ["windows-x86_64", "linux-x86_64"],
+        "tools": [
+            {"id": "gateway.info", "category": "Gateway/Status", "description": "Read status.", "access": "read", "probe": true},
+            {"id": "gateway.clients", "category": "Gateway/Access", "description": "List clients.", "access": "read", "probe": false},
+            {"id": "gateway.modules", "category": "Gateway/Registry", "description": "List modules.", "access": "read", "probe": false},
+            {"id": "gateway.audit", "category": "Gateway/Audit", "description": "Read audit.", "access": "read", "probe": false},
+            {"id": "gateway.allow_callback", "category": "Gateway/Access", "description": "Allow callback.", "access": "change", "probe": false},
+            {"id": "gateway.revoke", "category": "Gateway/Access", "description": "Revoke client.", "access": "change", "probe": false},
+            {"id": "gateway.register", "category": "Gateway/Registry", "description": "Register module.", "access": "change", "probe": false}
+        ]
+    });
+    let manifest =
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&gateway_v2).unwrap()).unwrap();
+    assert_eq!(manifest.schema_version, 2);
+    assert_eq!(manifest.tools.len(), 7);
+
+    // Build simulated live Gateway 7-tool catalog and verify ONLY gateway.info is selected for probing
+    let make_live_tool = |name: &str, ro: bool, destructive: bool| {
+        let mut t = Tool::new(name.to_owned(), "desc", Arc::new(Map::new()));
+        t.annotations = Some(
+            ToolAnnotations::new()
+                .read_only(ro)
+                .destructive(destructive),
+        );
+        t
+    };
+    let live_tools = vec![
+        make_live_tool("gateway.info", true, false),
+        make_live_tool("gateway.clients", true, false),
+        make_live_tool("gateway.modules", true, false),
+        make_live_tool("gateway.audit", true, false),
+        make_live_tool("gateway.allow_callback", false, true),
+        make_live_tool("gateway.revoke", false, true),
+        make_live_tool("gateway.register", false, true),
+    ];
+    let (seen, probes) = validate_catalog_against_manifest(&live_tools, &manifest).unwrap();
+    assert_eq!(seen.len(), 7);
+    assert_eq!(probes.len(), 1);
+    assert_eq!(probes[0].id, "gateway.info");
+    assert_eq!(probes[0].access, ToolAccess::Read);
+    assert!(probes[0].probe);
+
+    // Reject unknown tool in isolated catalog
+    let mut extra_tools = live_tools.clone();
+    extra_tools.push(make_live_tool("gateway.sneaky", true, false));
+    assert_eq!(
+        validate_catalog_against_manifest(&extra_tools, &manifest)
+            .unwrap_err()
+            .code(),
+        "PROBE_FAILED"
+    );
+
+    // Reject mutation marked as probe=true
+    let mut bad_mut_probe = gateway_v2.clone();
+    bad_mut_probe["tools"][4]["probe"] = json!(true);
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&bad_mut_probe).unwrap())
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
+
+    // Reject duplicate tool IDs even when objects differ
+    let mut bad_dup = gateway_v2.clone();
+    bad_dup["tools"].as_array_mut().unwrap().push(json!({
+        "id": "gateway.info",
+        "category": "Gateway/Other",
+        "description": "Different description",
+        "access": "read",
+        "probe": false
+    }));
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&bad_dup).unwrap())
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
+
+    // Reject v2 manifest with zero probe=true tools
+    let mut bad_no_probe = gateway_v2.clone();
+    bad_no_probe["tools"][0]["probe"] = json!(false);
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&bad_no_probe).unwrap())
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
+
+    // Reject unknown schema version
+    let mut bad_ver = gateway_v2.clone();
+    bad_ver["schema_version"] = json!(3);
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&bad_ver).unwrap())
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
+
+    // Reject UTF-8 BOM
+    let mut bom_bytes = vec![0xEF, 0xBB, 0xBF];
+    bom_bytes.extend_from_slice(&serde_json::to_vec(&gateway_v2).unwrap());
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&bom_bytes)
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
+
+    // Reject unknown v1 module (never sort-order fallback!)
+    let unknown_v1 = json!({
+        "schema_version": 1,
+        "product": "JOONS 3.0",
+        "module": "JOONS Unknown 261218",
+        "revision": "261218",
+        "repository": "dbdefault/joons-unknown",
+        "transport": "stdio",
+        "executable": "joons-unknown",
+        "args": ["serve"],
+        "targets": ["windows-x86_64", "linux-x86_64"],
+        "tools": [
+            {"id": "unknown.alpha", "category": "Test", "description": "Alpha"}
+        ]
+    });
+    assert_eq!(
+        parse_and_validate_manifest_bytes(&serde_json::to_vec(&unknown_v1).unwrap())
+            .unwrap_err()
+            .code(),
+        "ARCHIVE_INVALID"
+    );
 }
 
 #[test]
@@ -280,26 +478,14 @@ fn rejects_modified_expired_and_replayed_plans() {
             ledger_path: Some(tmp.path().join("used.jsonl").to_string_lossy().into_owned()),
             ..Default::default()
         },
-        targets: vec![TargetConfig {
-            alias: "lab-a".into(),
-            groups: vec!["lab".into()],
-            transport: TransportKind::Local,
-            ssh_alias: None,
-            platform: plat.clone(),
-            approved_modules: vec!["joons-check".into()],
-            install_root: tmp.path().join("root").to_string_lossy().into_owned(),
-            staging_root: tmp.path().join("stage").to_string_lossy().into_owned(),
-            release_bin: tmp
-                .path()
-                .join("missing-release")
-                .to_string_lossy()
-                .into_owned(),
-            deploy_bin: None,
-            consumer: ConsumerKind::Stdio,
-            service: None,
-            consumer_hook: None,
-            lock_dir: None,
-        }],
+        targets: vec![make_local_target(
+            "lab-a",
+            &plat,
+            &tmp.path().join("root"),
+            &tmp.path().join("stage"),
+            &tmp.path().join("missing-release"),
+            None,
+        )],
     };
     let mut platforms = BTreeMap::new();
     platforms.insert(
@@ -351,11 +537,274 @@ fn rejects_modified_expired_and_replayed_plans() {
     let err = load_and_verify_plan(&exp_path, &exp_sha, None).unwrap_err();
     assert_eq!(err.code(), "PLAN_EXPIRED");
 
-    // Replay protection
+    // Replay protection (claim file persists even after simulated crash before completion)
     let ledger = tmp.path().join("used.jsonl");
-    joons_deploy::plan::record_used_plan(&ledger, "run-1", &sha).unwrap();
+    let _claim = claim_plan_atomic(&ledger, "run-0123456789abcdef", &sha).unwrap();
     let err = load_and_verify_plan(&plan_path, &sha, Some(&ledger)).unwrap_err();
     assert_eq!(err.code(), "PLAN_REPLAYED");
+}
+
+#[tokio::test]
+async fn target_binding_blocks_alias_remapping_known_hosts_and_path_drift() {
+    let tmp = TempDir::new().unwrap();
+    let plat = current_platform().to_owned();
+    let known_hosts = tmp.path().join("known_hosts");
+    fs::write(
+        &known_hosts,
+        "host-a.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOriginalKeyMaterial\n",
+    )
+    .unwrap();
+
+    let mut target = make_local_target(
+        "remote-node",
+        &plat,
+        &tmp.path().join("root"),
+        &tmp.path().join("stage"),
+        &tmp.path().join("release"),
+        None,
+    );
+    target.transport = TransportKind::Ssh;
+    target.ssh_alias = Some("host-a.example.invalid".into());
+    target.ssh_host = Some("host-a.example.invalid".into());
+    target.ssh_user = Some("deployuser".into());
+    target.ssh_port = Some(2222);
+    target.ssh_known_hosts = Some(known_hosts.to_string_lossy().into_owned());
+
+    let cfg = DeployConfig {
+        schema_version: 1,
+        defaults: DefaultsConfig {
+            ledger_path: Some(tmp.path().join("used.jsonl").to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        targets: vec![target],
+    };
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        plat.clone(),
+        PlatformPin {
+            asset: "pkg.tar.gz".into(),
+            archive_sha256: "a".repeat(64),
+            receipt_sha256: "b".repeat(64),
+            signature_asset: None,
+            min_glibc: None,
+        },
+    );
+    let pins = PinsCatalog {
+        schema_version: 1,
+        releases: vec![ReleasePin {
+            module: "joons-check".into(),
+            repository: "dbdefault/joons-check".into(),
+            tag: "261218-test".into(),
+            commit: "4c9a698b507feb2f54e3ee802e46389f13a01e40".into(),
+            signature_required: false,
+            minisign_pubkey: None,
+            platforms,
+        }],
+    };
+
+    let selected: Vec<_> = cfg.targets.iter().collect();
+    let plan = build_apply_plan(
+        &cfg,
+        &pins,
+        "joons-check",
+        "261218-test",
+        &selected,
+        &Default::default(),
+        None,
+        PlanAction::Apply,
+    )
+    .unwrap();
+    let plan_path = tmp.path().join("plan.json");
+    let sha = save_plan(&plan_path, &plan).unwrap();
+
+    // Ensure saved plan JSON does NOT leak private SSH hostname/user/host-key inventory
+    let raw_plan = fs::read_to_string(&plan_path).unwrap();
+    assert!(!raw_plan.contains("host-a.example.invalid"));
+    assert!(!raw_plan.contains("deployuser"));
+    assert!(!raw_plan.contains("AAAAC3NzaC1lZDI1NTE5AAAAIOriginalKeyMaterial"));
+
+    // 1. Alias remapping (ssh_host changed after approval) -> TARGET_CHANGED
+    let mut remapped = cfg.clone();
+    remapped.targets[0].ssh_host = Some("host-b.example.invalid".into());
+    let err = execute_plan(&remapped, Some(&pins), &plan, &sha)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "TARGET_CHANGED");
+
+    // 2. Changed install_root after approval -> TARGET_CHANGED
+    let mut changed_path = cfg.clone();
+    changed_path.targets[0].install_root = tmp.path().join("evil-root").to_string_lossy().into();
+    let err = execute_plan(&changed_path, Some(&pins), &plan, &sha)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "TARGET_CHANGED");
+
+    // 3. Pinned known_hosts identity changed after approval -> TARGET_CHANGED
+    fs::write(
+        &known_hosts,
+        "host-a.example.invalid ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIDifferentHostKey\n",
+    )
+    .unwrap();
+    let err = execute_plan(&cfg, Some(&pins), &plan, &sha)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code(), "TARGET_CHANGED");
+
+    // 4. Target-side under-lock binding check rejects drifted execution path
+    let fake_release = tmp.path().join("fake-release");
+    fs::write(&fake_release, b"stub").unwrap();
+    let req = TargetRequest::Apply {
+        run_id: "run-0123456789abcdef".into(),
+        plan_sha256: sha.clone(),
+        expected_exec_binding_sha256: "f".repeat(64),
+        module: "joons-check".into(),
+        repository: "dbdefault/joons-check".into(),
+        commit: "4c9a698b507feb2f54e3ee802e46389f13a01e40".into(),
+        expected_platform: plat,
+        archive_path: tmp.path().join("pkg.tar.gz").to_string_lossy().into(),
+        archive_sha256: "a".repeat(64),
+        receipt_sha256: "b".repeat(64),
+        signature_required: false,
+        signature_path: None,
+        minisign_pubkey: None,
+        min_glibc: None,
+        expected_previous_receipt: None,
+        install_root: tmp.path().join("root").to_string_lossy().into(),
+        staging_root: tmp.path().join("stage").to_string_lossy().into(),
+        release_bin: fake_release.to_string_lossy().into(),
+        launcher_dir: None,
+        lock_dir: Some(tmp.path().join("locks").to_string_lossy().into()),
+        consumer: ConsumerKind::Stdio,
+        service: None,
+        consumer_hook: None,
+        retain_healthy_slots: 2,
+        command_timeout_secs: 10,
+    };
+    let resp = execute_target_request(req).await;
+    assert_eq!(resp.error_code.as_deref(), Some("TARGET_CHANGED"));
+}
+
+#[tokio::test]
+async fn atomic_plan_claim_blocks_ten_simultaneous_callers_and_second_coordinator() {
+    let tmp = TempDir::new().unwrap();
+    let ledger = tmp.path().join("coord1").join("used-plans.jsonl");
+    let plan_sha = "1".repeat(64);
+
+    // 1. Ten simultaneous callers racing to claim the same plan digest: exactly 1 wins, 9 get PLAN_REPLAYED
+    let mut handles = Vec::new();
+    for i in 0..10 {
+        let ledger_c = ledger.clone();
+        let sha_c = plan_sha.clone();
+        handles.push(tokio::spawn(async move {
+            claim_plan_atomic(&ledger_c, &format!("run-{i:016x}"), &sha_c)
+        }));
+    }
+    let mut wins = 0usize;
+    let mut replayed = 0usize;
+    for h in handles {
+        match h.await.unwrap() {
+            Ok(_) => wins += 1,
+            Err(DeployError::PlanReplayed(_)) => replayed += 1,
+            Err(other) => panic!("unexpected error: {other}"),
+        }
+    }
+    assert_eq!(wins, 1);
+    assert_eq!(replayed, 9);
+
+    // 2. Second coordinator (independent state dir) attempting the exact same plan_sha256 on the same target
+    let plat = current_platform().to_owned();
+    let fake_release = tmp.path().join("fake-release");
+    fs::write(&fake_release, b"stub").unwrap();
+    let install_root = tmp.path().join("root");
+    let staging_root = tmp.path().join("stage");
+    let lock_dir = tmp.path().join("locks");
+    let exec_binding = compute_target_exec_binding_sha256(
+        &plat,
+        "joons-check",
+        &install_root.to_string_lossy(),
+        &staging_root.to_string_lossy(),
+        Some(&lock_dir.to_string_lossy()),
+        &fake_release.to_string_lossy(),
+        None,
+        ConsumerKind::Stdio,
+        None,
+        None,
+        2,
+        false,
+    );
+    let make_req = |run_id: &str| TargetRequest::Apply {
+        run_id: run_id.into(),
+        plan_sha256: plan_sha.clone(),
+        expected_exec_binding_sha256: exec_binding.clone(),
+        module: "joons-check".into(),
+        repository: "dbdefault/joons-check".into(),
+        commit: "4c9a698b507feb2f54e3ee802e46389f13a01e40".into(),
+        expected_platform: plat.clone(),
+        archive_path: tmp.path().join("missing.tar.gz").to_string_lossy().into(),
+        archive_sha256: "a".repeat(64),
+        receipt_sha256: "b".repeat(64),
+        signature_required: false,
+        signature_path: None,
+        minisign_pubkey: None,
+        min_glibc: None,
+        expected_previous_receipt: None,
+        install_root: install_root.to_string_lossy().into(),
+        staging_root: staging_root.to_string_lossy().into(),
+        release_bin: fake_release.to_string_lossy().into(),
+        launcher_dir: None,
+        lock_dir: Some(lock_dir.to_string_lossy().into()),
+        consumer: ConsumerKind::Stdio,
+        service: None,
+        consumer_hook: None,
+        retain_healthy_slots: 2,
+        command_timeout_secs: 10,
+    };
+
+    // First coordinator reaches target and consumes plan_sha under deploy-host.lock
+    let first = execute_target_request(make_req("run-aaaaaaaaaaaaaaaa")).await;
+    assert_ne!(first.error_code.as_deref(), Some("PLAN_REPLAYED"));
+
+    // Second coordinator with the same plan_sha is rejected on target with PLAN_REPLAYED
+    let second = execute_target_request(make_req("run-bbbbbbbbbbbbbbbb")).await;
+    assert_eq!(second.error_code.as_deref(), Some("PLAN_REPLAYED"));
+}
+
+#[tokio::test]
+async fn prepare_run_and_scoped_cleanup_preserve_intent_and_reject_traversal() {
+    let tmp = TempDir::new().unwrap();
+    let staging = tmp.path().join("staging");
+    let run_id = "run-0123456789abcdef";
+
+    // PrepareRun creates `<staging>/runs/<run_id>/upload`
+    let prep = execute_target_request(TargetRequest::PrepareRun {
+        run_id: run_id.into(),
+        staging_root: staging.to_string_lossy().into(),
+    })
+    .await;
+    assert_eq!(prep.status, "verified");
+    let upload_dir = staging.join("runs").join(run_id).join("upload");
+    assert!(upload_dir.is_dir());
+
+    // Place a temporary uploaded archive inside the run dir and an intent.json outside it
+    fs::write(upload_dir.join("pkg.tar.gz"), b"temp-upload").unwrap();
+    fs::write(staging.join("intent.json"), b"{\"keep\":true}").unwrap();
+    let outside_file = tmp.path().join("outside-keep.txt");
+    fs::write(&outside_file, b"untouched").unwrap();
+
+    // Traversal run_id must be rejected by both PrepareRun and cleanup_run_staging
+    let bad_prep = execute_target_request(TargetRequest::PrepareRun {
+        run_id: "../escape".into(),
+        staging_root: staging.to_string_lossy().into(),
+    })
+    .await;
+    assert_eq!(bad_prep.error_code.as_deref(), Some("INPUT_ERROR"));
+    assert!(cleanup_run_staging(&staging, "../escape").is_some());
+
+    // Scoped cleanup removes ONLY this run's directory and preserves intent.json and outside files
+    assert!(cleanup_run_staging(&staging, run_id).is_none());
+    assert!(!staging.join("runs").join(run_id).exists());
+    assert!(staging.join("intent.json").is_file());
+    assert!(outside_file.is_file());
 }
 
 #[test]
@@ -424,6 +873,17 @@ async fn concurrent_lock_and_three_target_canary_halt_leave_third_untouched() {
     let fake_release = tmp.path().join("fake-release");
     fs::write(&fake_release, b"stub").unwrap();
 
+    let mut t1 = make_local_target(
+        "t1-unreachable",
+        &plat,
+        &tmp.path().join("r1"),
+        &tmp.path().join("s1"),
+        &fake_release,
+        None,
+    );
+    t1.transport = TransportKind::Ssh;
+    t1.ssh_alias = Some("nonexistent.invalid".into());
+
     let cfg = DeployConfig {
         schema_version: 1,
         defaults: DefaultsConfig {
@@ -431,57 +891,23 @@ async fn concurrent_lock_and_three_target_canary_halt_leave_third_untouched() {
             ..Default::default()
         },
         targets: vec![
-            // Target 1: missing release_bin -> BOOTSTRAP_REQUIRED? Actually let's make target 2 fail via lock
-            // and target 1 fail or succeed. To test 3 targets where target 2 fails and target 3 stays untouched,
-            // let's make target 1 unreachable? No, target 1 pending_unreachable continues to target 2!
-            TargetConfig {
-                alias: "t1-unreachable".into(),
-                groups: vec!["lab".into()],
-                transport: TransportKind::Ssh,
-                ssh_alias: Some("nonexistent.invalid".into()),
-                platform: plat.clone(),
-                approved_modules: vec!["joons-check".into()],
-                install_root: tmp.path().join("r1").to_string_lossy().into_owned(),
-                staging_root: tmp.path().join("s1").to_string_lossy().into_owned(),
-                release_bin: fake_release.to_string_lossy().into_owned(),
-                deploy_bin: None,
-                consumer: ConsumerKind::Stdio,
-                service: None,
-                consumer_hook: None,
-                lock_dir: None,
-            },
-            TargetConfig {
-                alias: "t2-locked".into(),
-                groups: vec!["lab".into()],
-                transport: TransportKind::Local,
-                ssh_alias: None,
-                platform: plat.clone(),
-                approved_modules: vec!["joons-check".into()],
-                install_root: tmp.path().join("r2").to_string_lossy().into_owned(),
-                staging_root: tmp.path().join("s2").to_string_lossy().into_owned(),
-                release_bin: fake_release.to_string_lossy().into_owned(),
-                deploy_bin: None,
-                consumer: ConsumerKind::Stdio,
-                service: None,
-                consumer_hook: None,
-                lock_dir: Some(lock_dir_2.to_string_lossy().into_owned()),
-            },
-            TargetConfig {
-                alias: "t3-untouched".into(),
-                groups: vec!["lab".into()],
-                transport: TransportKind::Local,
-                ssh_alias: None,
-                platform: plat.clone(),
-                approved_modules: vec!["joons-check".into()],
-                install_root: tmp.path().join("r3").to_string_lossy().into_owned(),
-                staging_root: tmp.path().join("s3").to_string_lossy().into_owned(),
-                release_bin: fake_release.to_string_lossy().into_owned(),
-                deploy_bin: None,
-                consumer: ConsumerKind::Stdio,
-                service: None,
-                consumer_hook: None,
-                lock_dir: None,
-            },
+            t1,
+            make_local_target(
+                "t2-locked",
+                &plat,
+                &tmp.path().join("r2"),
+                &tmp.path().join("s2"),
+                &fake_release,
+                Some(&lock_dir_2),
+            ),
+            make_local_target(
+                "t3-untouched",
+                &plat,
+                &tmp.path().join("r3"),
+                &tmp.path().join("s3"),
+                &fake_release,
+                None,
+            ),
         ],
     };
 
@@ -556,8 +982,6 @@ async fn concurrent_lock_and_three_target_canary_halt_leave_third_untouched() {
 
 #[test]
 fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
-    use joons_deploy::engine::{TargetReportEntry, compute_report_exit_code};
-
     let make_entry = |status: &str, error_code: Option<&str>| TargetReportEntry {
         alias: "lab-linux-a".into(),
         platform: "linux-x86_64".into(),
@@ -573,21 +997,19 @@ fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
         probe_result: None,
         rollback_result: Some("rolled_back".into()),
         cleanup_candidates: vec![],
+        cleanup_error: None,
         elapsed_ms: 10,
         timestamp_utc: "2026-12-18T12:00:00Z".into(),
     };
 
-    // Normal apply verified -> 0
     assert_eq!(
         compute_report_exit_code(PlanAction::Apply, &[make_entry("verified", None)]),
         0
     );
-    // Manual rollback succeeded cleanly -> 0
     assert_eq!(
         compute_report_exit_code(PlanAction::Rollback, &[make_entry("rolled_back", None)]),
         0
     );
-    // Auto rollback after failed apply -> 1
     assert_eq!(
         compute_report_exit_code(
             PlanAction::Apply,
@@ -595,12 +1017,10 @@ fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
         ),
         1
     );
-    // Auto rollback after failed retry -> 1
     assert_eq!(
         compute_report_exit_code(PlanAction::Retry, &[make_entry("rolled_back", None)]),
         1
     );
-    // Manual rollback with error or rollback_failed -> 1
     assert_eq!(
         compute_report_exit_code(
             PlanAction::Rollback,
@@ -615,7 +1035,6 @@ fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
         ),
         1
     );
-    // Pending unreachable only -> 3
     assert_eq!(
         compute_report_exit_code(
             PlanAction::Apply,

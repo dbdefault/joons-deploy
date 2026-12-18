@@ -38,6 +38,9 @@ pub enum DeployError {
     #[error("target busy or locked: {0}")]
     TargetLocked(String),
 
+    #[error("target configuration changed after plan approval: {0}")]
+    TargetChanged(String),
+
     #[error("plan expired: {0}")]
     PlanExpired(String),
 
@@ -90,6 +93,7 @@ impl DeployError {
             Self::PrivilegeError(_) => "PRIVILEGE_ERROR",
             Self::PendingUnreachable(_) => "PENDING_UNREACHABLE",
             Self::TargetLocked(_) => "TARGET_LOCKED",
+            Self::TargetChanged(_) => "TARGET_CHANGED",
             Self::PlanExpired(_) => "PLAN_EXPIRED",
             Self::PlanModified(_) => "PLAN_MODIFIED",
             Self::PlanReplayed(_) => "PLAN_REPLAYED",

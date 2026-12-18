@@ -10,9 +10,16 @@ use sha2::{Digest, Sha256};
 use tar::Archive;
 
 use crate::error::{DeployError, DeployResult};
+use crate::manifest::{ModuleManifest, parse_and_validate_manifest_bytes};
 
 pub const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024; // 256 MiB
 pub const MAX_ARCHIVE_ENTRIES: usize = 64;
+
+#[derive(Debug, Clone)]
+pub struct VerifiedPackage {
+    pub receipt: Value,
+    pub manifest: ModuleManifest,
+}
 
 pub fn sha256_file(path: &Path) -> DeployResult<String> {
     let mut file = File::open(path)?;
@@ -122,7 +129,7 @@ pub fn extract_and_verify_archive(
     signature_required: bool,
     sig_path: Option<&Path>,
     minisign_pubkey: Option<&str>,
-) -> DeployResult<Value> {
+) -> DeployResult<VerifiedPackage> {
     // 1. Verify archive SHA-256 BEFORE unpacking anything.
     let actual_archive_sha = sha256_file(archive_path)?;
     if actual_archive_sha != expected_archive_sha256 {
@@ -190,8 +197,8 @@ pub fn extract_and_verify_archive(
 
     let receipt: Value = serde_json::from_slice(&fs::read(&receipt_path)?)
         .map_err(|_| DeployError::ArchiveInvalid("invalid receipt.json".into()))?;
-    let module_doc: Value = serde_json::from_slice(&fs::read(&module_path)?)
-        .map_err(|_| DeployError::ArchiveInvalid("invalid module.json".into()))?;
+    let module_bytes = fs::read(&module_path)?;
+    let manifest = parse_and_validate_manifest_bytes(&module_bytes)?;
 
     let (exp_os, exp_arch) = expected_platform.split_once('-').ok_or_else(|| {
         DeployError::PlatformMismatch(format!("invalid expected platform '{expected_platform}'"))
@@ -205,7 +212,7 @@ pub fn extract_and_verify_archive(
         )));
     }
     if receipt["repository"].as_str() != Some(expected_repository)
-        || module_doc["repository"].as_str() != Some(expected_repository)
+        || manifest.repository != expected_repository
     {
         return Err(DeployError::PinMismatch(
             "package repository does not match trusted plan".into(),
@@ -225,6 +232,12 @@ pub fn extract_and_verify_archive(
     let executable = receipt["executable"]
         .as_str()
         .ok_or_else(|| DeployError::ArchiveInvalid("receipt missing executable".into()))?;
+    if manifest.executable != executable {
+        return Err(DeployError::ArchiveInvalid(format!(
+            "module.json executable '{}' does not match receipt '{}'",
+            manifest.executable, executable
+        )));
+    }
     let companions: Vec<String> = receipt
         .get("companions")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -243,6 +256,11 @@ pub fn extract_and_verify_archive(
     let files_obj = receipt["files"]
         .as_object()
         .ok_or_else(|| DeployError::ArchiveInvalid("receipt missing files map".into()))?;
+    if !files_obj.contains_key("module.json") {
+        return Err(DeployError::ArchiveInvalid(
+            "receipt.json files map must include module.json".into(),
+        ));
+    }
     for (fname, expected_hash_val) in files_obj {
         let expected_hash = expected_hash_val
             .as_str()
@@ -286,7 +304,7 @@ pub fn extract_and_verify_archive(
         }
     }
 
-    Ok(receipt)
+    Ok(VerifiedPackage { receipt, manifest })
 }
 
 fn extract_tar_gz(archive_path: &Path, dest_dir: &Path) -> DeployResult<Vec<String>> {

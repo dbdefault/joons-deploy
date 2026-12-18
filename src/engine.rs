@@ -7,8 +7,9 @@ use serde::{Deserialize, Serialize};
 use crate::config::{DeployConfig, PinsCatalog, TargetConfig, TransportKind};
 use crate::error::{DeployError, DeployResult};
 use crate::plan::{
-    DeployPlan, PlanAction, PlannedTarget, default_ledger_path, format_utc, now_utc,
-    record_used_plan, verify_plan_against_pins,
+    DeployPlan, PlanAction, PlannedTarget, claim_plan_atomic, default_ledger_path,
+    finalize_plan_claim, format_utc, now_utc, verify_plan_against_pins,
+    verify_plan_target_bindings,
 };
 use crate::probe::ProbeResult;
 use crate::target::{TargetRequest, TargetResponse, execute_target_request, inspect_local_version};
@@ -31,6 +32,8 @@ pub struct TargetReportEntry {
     pub probe_result: Option<ProbeResult>,
     pub rollback_result: Option<String>,
     pub cleanup_candidates: Vec<String>,
+    #[serde(default)]
+    pub cleanup_error: Option<String>,
     pub elapsed_ms: u64,
     pub timestamp_utc: String,
 }
@@ -66,9 +69,6 @@ pub async fn query_target_version(
             if !allow_remote {
                 return (None, None, "remote_unprobed".into());
             }
-            let Some(ssh_alias) = target.ssh_alias.as_deref() else {
-                return (None, None, "unknown".into());
-            };
             let deploy_bin = target.deploy_bin.as_deref().unwrap_or("joons-deploy");
             let req = TargetRequest::Versions {
                 install_root: target.install_root.clone(),
@@ -77,7 +77,7 @@ pub async fn query_target_version(
                 return (None, None, "unknown".into());
             };
             match ssh_exec_stdin_json(
-                ssh_alias,
+                target,
                 deploy_bin,
                 &payload,
                 cfg.defaults.connect_timeout_secs,
@@ -129,10 +129,13 @@ pub async fn execute_plan(
         verify_plan_against_pins(plan, pins)?;
     }
 
-    // Record plan digest in replay ledger before mutating targets.
-    if let Some(ledger) = default_ledger_path(cfg) {
-        record_used_plan(&ledger, &plan.run_id, plan_sha256)?;
-    }
+    // Validate all bound target configurations & SSH identities BEFORE claiming or uploading anything.
+    verify_plan_target_bindings(plan, cfg)?;
+
+    // Atomically claim the plan digest via O_EXCL before any side effects.
+    let ledger = default_ledger_path(cfg)
+        .ok_or_else(|| DeployError::Config("unable to resolve coordinator state ledger".into()))?;
+    let claim_path = claim_plan_atomic(&ledger, &plan.run_id, plan_sha256)?;
 
     let dl_tmp = tempfile::tempdir()?;
     let mut results = Vec::with_capacity(plan.targets.len());
@@ -156,6 +159,7 @@ pub async fn execute_plan(
                 probe_result: None,
                 rollback_result: None,
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
                 elapsed_ms: 0,
                 timestamp_utc: format_utc(now_utc()),
             });
@@ -169,7 +173,7 @@ pub async fn execute_plan(
                 results.push(failure_entry(
                     pt,
                     "preflight",
-                    "CONFIG_ERROR",
+                    "TARGET_CHANGED",
                     "failed",
                     start.elapsed().as_millis() as u64,
                 ));
@@ -178,12 +182,23 @@ pub async fn execute_plan(
         };
 
         let resp = match plan.action {
-            PlanAction::Rollback => execute_single_rollback(cfg, target_cfg, plan, pt).await,
+            PlanAction::Rollback => {
+                execute_single_rollback(cfg, target_cfg, plan, plan_sha256, pt).await
+            }
             PlanAction::Apply | PlanAction::Retry => {
                 let pubkey = pins
                     .and_then(|p| p.find_release(&plan.module, &plan.tag).ok())
                     .and_then(|r| r.minisign_pubkey.clone());
-                execute_single_apply(cfg, target_cfg, plan, pt, pubkey, dl_tmp.path()).await
+                execute_single_apply(
+                    cfg,
+                    target_cfg,
+                    plan,
+                    plan_sha256,
+                    pt,
+                    pubkey,
+                    dl_tmp.path(),
+                )
+                .await
             }
         };
 
@@ -211,12 +226,29 @@ pub async fn execute_plan(
             probe_result: resp.probe_result,
             rollback_result: resp.rollback_result,
             cleanup_candidates: resp.cleanup_candidates,
+            cleanup_error: resp.cleanup_error,
             elapsed_ms: elapsed,
             timestamp_utc: format_utc(now_utc()),
         });
     }
 
     let exit_code = compute_report_exit_code(plan.action, &results);
+    let final_state = if results.iter().any(|r| r.status == "unknown") {
+        "unknown"
+    } else if exit_code == 0 {
+        "completed"
+    } else {
+        "failed"
+    };
+    let _ = finalize_plan_claim(
+        &ledger,
+        &claim_path,
+        &plan.run_id,
+        plan_sha256,
+        final_state,
+        exit_code,
+    );
+
     Ok(DeployReport {
         schema_version: SCHEMA_VERSION,
         product: PRODUCT.into(),
@@ -269,6 +301,7 @@ fn failure_entry(
         probe_result: None,
         rollback_result: None,
         cleanup_candidates: Vec::new(),
+        cleanup_error: None,
         elapsed_ms,
         timestamp_utc: format_utc(now_utc()),
     }
@@ -278,6 +311,7 @@ async fn execute_single_apply(
     cfg: &DeployConfig,
     target: &TargetConfig,
     plan: &DeployPlan,
+    plan_sha256: &str,
     pt: &PlannedTarget,
     minisign_pubkey: Option<String>,
     dl_dir: &Path,
@@ -306,6 +340,7 @@ async fn execute_single_apply(
                 probe_result: None,
                 rollback_result: None,
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
             };
         }
     };
@@ -336,6 +371,8 @@ async fn execute_single_apply(
         TransportKind::Local => {
             let req = TargetRequest::Apply {
                 run_id: plan.run_id.clone(),
+                plan_sha256: plan_sha256.to_owned(),
+                expected_exec_binding_sha256: pt.target_exec_binding_sha256.clone(),
                 module: plan.module.clone(),
                 repository: plan.repository.clone(),
                 commit: plan.commit.clone(),
@@ -351,6 +388,7 @@ async fn execute_single_apply(
                 install_root: target.install_root.clone(),
                 staging_root: target.staging_root.clone(),
                 release_bin: target.release_bin.clone(),
+                launcher_dir: target.launcher_dir.clone(),
                 lock_dir: target.lock_dir.clone(),
                 consumer: target.consumer,
                 service: target.service.clone(),
@@ -361,37 +399,35 @@ async fn execute_single_apply(
             execute_target_request(req).await
         }
         TransportKind::Ssh => {
-            let Some(ssh_alias) = target.ssh_alias.as_deref() else {
-                return TargetResponse {
-                    status: "failed".into(),
-                    phase: "preflight".into(),
-                    error_code: Some("CONFIG_ERROR".into()),
-                    detail: Some("missing ssh_alias".into()),
-                    previous_receipt: pt.previous_receipt.clone(),
-                    active_receipt: pt.previous_receipt.clone(),
-                    observed_build: None,
-                    installed_state: "unchanged".into(),
-                    live_state: "unchanged".into(),
-                    catalog_synced: None,
-                    probe_result: None,
-                    rollback_result: None,
-                    cleanup_candidates: Vec::new(),
-                };
+            // 1. Create unique private per-run upload directory on the target first.
+            let prep_req = TargetRequest::PrepareRun {
+                run_id: plan.run_id.clone(),
+                staging_root: target.staging_root.clone(),
             };
+            let prep_resp = dispatch_ssh_target(cfg, target, &prep_req, pt, false).await;
+            if prep_resp.status != "verified" {
+                return prep_resp;
+            }
             let sep = if target.platform.starts_with("windows") {
                 "\\"
             } else {
                 "/"
             };
+            let remote_upload_dir = prep_resp.detail.unwrap_or_else(|| {
+                format!(
+                    "{}{sep}runs{sep}{}{sep}upload",
+                    target.staging_root.trim_end_matches(['/', '\\']),
+                    plan.run_id
+                )
+            });
             let remote_archive = format!(
-                "{}{}{}-{}",
-                target.staging_root.trim_end_matches(['/', '\\']),
-                sep,
-                plan.run_id,
+                "{}{sep}{}",
+                remote_upload_dir.trim_end_matches(['/', '\\']),
                 pt.asset
             );
+
             if let Err(e) = scp_upload(
-                ssh_alias,
+                target,
                 &archive_local,
                 &remote_archive,
                 cfg.defaults.connect_timeout_secs,
@@ -417,6 +453,7 @@ async fn execute_single_apply(
                     probe_result: None,
                     rollback_result: None,
                     cleanup_candidates: Vec::new(),
+                    cleanup_error: None,
                 };
             }
 
@@ -424,7 +461,7 @@ async fn execute_single_apply(
             if let Some(sig_path) = sig_local {
                 let rsig = format!("{remote_archive}.minisig");
                 if scp_upload(
-                    ssh_alias,
+                    target,
                     &sig_path,
                     &rsig,
                     cfg.defaults.connect_timeout_secs,
@@ -439,6 +476,8 @@ async fn execute_single_apply(
 
             let req = TargetRequest::Apply {
                 run_id: plan.run_id.clone(),
+                plan_sha256: plan_sha256.to_owned(),
+                expected_exec_binding_sha256: pt.target_exec_binding_sha256.clone(),
                 module: plan.module.clone(),
                 repository: plan.repository.clone(),
                 commit: plan.commit.clone(),
@@ -454,6 +493,7 @@ async fn execute_single_apply(
                 install_root: target.install_root.clone(),
                 staging_root: target.staging_root.clone(),
                 release_bin: target.release_bin.clone(),
+                launcher_dir: target.launcher_dir.clone(),
                 lock_dir: target.lock_dir.clone(),
                 consumer: target.consumer,
                 service: target.service.clone(),
@@ -461,7 +501,7 @@ async fn execute_single_apply(
                 retain_healthy_slots: plan.retain_healthy_slots,
                 command_timeout_secs: cfg.defaults.command_timeout_secs,
             };
-            dispatch_ssh_target(cfg, target, ssh_alias, &req, pt).await
+            dispatch_ssh_target(cfg, target, &req, pt, true).await
         }
     }
 }
@@ -470,15 +510,21 @@ async fn execute_single_rollback(
     cfg: &DeployConfig,
     target: &TargetConfig,
     plan: &DeployPlan,
+    plan_sha256: &str,
     pt: &PlannedTarget,
 ) -> TargetResponse {
     let req = TargetRequest::Rollback {
         run_id: plan.run_id.clone(),
+        plan_sha256: plan_sha256.to_owned(),
+        expected_exec_binding_sha256: pt.target_exec_binding_sha256.clone(),
         module: plan.module.clone(),
+        expected_platform: pt.platform.clone(),
         target_receipt: pt.receipt_sha256.clone(),
         expected_previous_receipt: pt.previous_receipt.clone(),
         install_root: target.install_root.clone(),
+        staging_root: target.staging_root.clone(),
         release_bin: target.release_bin.clone(),
+        launcher_dir: target.launcher_dir.clone(),
         lock_dir: target.lock_dir.clone(),
         consumer: target.consumer,
         service: target.service.clone(),
@@ -488,35 +534,16 @@ async fn execute_single_rollback(
     };
     match target.transport {
         TransportKind::Local => execute_target_request(req).await,
-        TransportKind::Ssh => {
-            let Some(ssh_alias) = target.ssh_alias.as_deref() else {
-                return TargetResponse {
-                    status: "failed".into(),
-                    phase: "preflight".into(),
-                    error_code: Some("CONFIG_ERROR".into()),
-                    detail: Some("missing ssh_alias".into()),
-                    previous_receipt: pt.previous_receipt.clone(),
-                    active_receipt: pt.previous_receipt.clone(),
-                    observed_build: None,
-                    installed_state: "unchanged".into(),
-                    live_state: "unchanged".into(),
-                    catalog_synced: None,
-                    probe_result: None,
-                    rollback_result: None,
-                    cleanup_candidates: Vec::new(),
-                };
-            };
-            dispatch_ssh_target(cfg, target, ssh_alias, &req, pt).await
-        }
+        TransportKind::Ssh => dispatch_ssh_target(cfg, target, &req, pt, true).await,
     }
 }
 
 async fn dispatch_ssh_target(
     cfg: &DeployConfig,
     target: &TargetConfig,
-    ssh_alias: &str,
     req: &TargetRequest,
     pt: &PlannedTarget,
+    post_switch_possible: bool,
 ) -> TargetResponse {
     let deploy_bin = target.deploy_bin.as_deref().unwrap_or("joons-deploy");
     let payload = match serde_json::to_vec(req) {
@@ -536,17 +563,18 @@ async fn dispatch_ssh_target(
                 probe_result: None,
                 rollback_result: None,
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
             };
         }
     };
 
     match ssh_exec_stdin_json(
-        ssh_alias,
+        target,
         deploy_bin,
         &payload,
         cfg.defaults.connect_timeout_secs,
         cfg.defaults.command_timeout_secs,
-        true,
+        post_switch_possible,
     )
     .await
     {
@@ -565,6 +593,7 @@ async fn dispatch_ssh_target(
                 probe_result: None,
                 rollback_result: None,
                 cleanup_candidates: Vec::new(),
+                cleanup_error: None,
             })
         }
         Err(e) => TargetResponse {
@@ -585,6 +614,7 @@ async fn dispatch_ssh_target(
             probe_result: None,
             rollback_result: None,
             cleanup_candidates: Vec::new(),
+            cleanup_error: None,
         },
     }
 }
