@@ -24,6 +24,7 @@ pub struct ManifestTool {
     pub description: String,
     pub access: ToolAccess,
     pub probe: bool,
+    pub input_schema: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -43,6 +44,9 @@ pub struct ModuleManifest {
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawToolV1 {
+    #[serde(default)]
+    metadata_only: bool,
+    input_schema: Option<Value>,
     id: String,
     category: String,
     description: String,
@@ -92,6 +96,12 @@ struct RawManifestV2 {
 /// Unknown v1 modules are rejected for automatic deployment.
 pub fn known_v1_probes(executable: &str) -> Option<&'static [&'static str]> {
     match executable {
+        "joons-gateway" => Some(&[
+            "gateway.info",
+            "gateway.clients",
+            "gateway.modules",
+            "gateway.audit",
+        ]),
         "joons-check" => Some(&["check.list", "check.status"]),
         "joons-release" => Some(&["release.info", "release.verify"]),
         "joons-developer" => Some(&["developer.info", "developer.check"]),
@@ -126,6 +136,16 @@ pub fn parse_and_validate_manifest_bytes(bytes: &[u8]) -> DeployResult<ModuleMan
 }
 
 fn parse_v1(val: Value) -> DeployResult<ModuleManifest> {
+    let schema: Value = serde_json::from_str(include_str!("../schema/module.schema.json"))
+        .expect("embedded manifest schema");
+    if !jsonschema::validator_for(&schema)
+        .expect("valid embedded schema")
+        .is_valid(&val)
+    {
+        return Err(DeployError::ArchiveInvalid(
+            "invalid shared v1 manifest".into(),
+        ));
+    }
     let raw: RawManifestV1 = serde_json::from_value(val).map_err(|e| {
         DeployError::ArchiveInvalid(format!("invalid v1 module.json structure: {e}"))
     })?;
@@ -147,6 +167,9 @@ fn parse_v1(val: Value) -> DeployResult<ModuleManifest> {
         ))
     })?;
 
+    if raw.repository.split_once('/').map(|(_, name)| name) != Some(raw.executable.as_str()) {
+        return Err(DeployError::ArchiveInvalid("repository mismatch".into()));
+    }
     let mut seen_ids = HashSet::new();
     let mut tools = Vec::with_capacity(raw.tools.len());
     for t in raw.tools {
@@ -157,11 +180,28 @@ fn parse_v1(val: Value) -> DeployResult<ModuleManifest> {
             )));
         }
         let is_probe = trusted_probes.contains(&t.id.as_str());
+        if t.metadata_only && is_probe
+            || (!t.metadata_only && !is_probe && raw.executable == "joons-gateway")
+        {
+            return Err(DeployError::ArchiveInvalid(format!(
+                "unexpected access for {}",
+                t.id
+            )));
+        }
+        if let Some(schema) = &t.input_schema {
+            jsonschema::validator_for(schema)
+                .map_err(|_| DeployError::ArchiveInvalid("invalid pinned input schema".into()))?;
+        }
         tools.push(ManifestTool {
             id: t.id,
             category: t.category,
             description: t.description,
-            access: ToolAccess::Read,
+            access: if t.metadata_only {
+                ToolAccess::Change
+            } else {
+                ToolAccess::Read
+            },
+            input_schema: t.input_schema,
             probe: is_probe,
         });
     }
@@ -228,6 +268,7 @@ fn parse_v2(val: Value) -> DeployResult<ModuleManifest> {
             category: t.category,
             description: t.description,
             access: t.access,
+            input_schema: None,
             probe: t.probe,
         });
     }

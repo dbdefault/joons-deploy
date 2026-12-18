@@ -89,11 +89,16 @@ async fn run_mcp_probe(
     } else {
         cmd.arg("start").arg(install_root);
     }
-    cmd.env_clear().stderr(Stdio::null()).kill_on_drop(true);
+    cmd.env_clear()
+        .env("JOONS_CONTRACT_PROBE", "1")
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
 
     #[cfg(windows)]
     if let Some(root) = std::env::var_os("SystemRoot") {
-        cmd.env("SystemRoot", root);
+        cmd.env("SystemRoot", root)
+            .env("TEMP", std::env::temp_dir())
+            .env("TMP", std::env::temp_dir());
     }
 
     let io = TokioChildProcess::builder(cmd)
@@ -241,6 +246,16 @@ pub fn validate_catalog_against_manifest<'a>(
                 }
             }
             ToolAccess::Change => {
+                if manifest.schema_version == 1
+                    && (destructive_hint != Some(true)
+                        || mt.input_schema.as_ref()
+                            != Some(&Value::Object(live.input_schema.as_ref().clone())))
+                {
+                    return Err(DeployError::ProbeFailed(format!(
+                        "mutation contract mismatch for {}",
+                        mt.id
+                    )));
+                }
                 if ro_hint != Some(false) {
                     return Err(DeployError::ProbeFailed(format!(
                         "change tool '{}' must declare readOnlyHint=false",
@@ -265,6 +280,10 @@ fn extract_and_verify_probe_responses(
     responses: &BTreeMap<String, Value>,
 ) -> DeployResult<Option<String>> {
     match module_id {
+        "joons-gateway" => Ok(responses
+            .get("gateway.info")
+            .and_then(|v| v["commit"].as_str())
+            .map(str::to_owned)),
         "joons-check" => {
             let status_val = responses.get("check.status").ok_or_else(|| {
                 DeployError::ProbeFailed("check.status probe response missing".into())

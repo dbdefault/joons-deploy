@@ -41,6 +41,20 @@
           "description": {
             "type": "string",
             "minLength": 1
+          },
+          "metadata_only": {
+            "const": true
+          },
+          "input_schema": {
+            "type": "object",
+            "required": [
+              "type"
+            ],
+            "properties": {
+              "type": {
+                "const": "object"
+              }
+            }
           }
         },
         "required": [
@@ -48,7 +62,15 @@
           "category",
           "description"
         ],
-        "additionalProperties": false
+        "additionalProperties": false,
+        "dependentRequired": {
+          "metadata_only": [
+            "input_schema"
+          ],
+          "input_schema": [
+            "metadata_only"
+          ]
+        }
       },
       "minItems": 1,
       "uniqueItems": true

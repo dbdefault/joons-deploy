@@ -430,6 +430,16 @@ fn update_target_plan_claim(claim_path: &Path, plan_sha256: &str, run_id: &str, 
     }
 }
 
+#[cfg(windows)]
+fn is_reparse_point(meta: &fs::Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    meta.file_attributes() & 0x400 != 0
+}
+#[cfg(not(windows))]
+fn is_reparse_point(_: &fs::Metadata) -> bool {
+    false
+}
+
 /// Removes ONLY this run's private staging directory (`<staging_root>/runs/<validated_run_id>`).
 /// Never deletes arbitrary paths from incoming JSON, active/rollback slots, or `intent.json`.
 /// Returns `Some(error_message)` if cleanup fails, without altering deployment status.
@@ -439,10 +449,16 @@ pub fn cleanup_run_staging(staging_root: &Path, run_id: &str) -> Option<String> 
             "refused cleanup: invalid run_id '{run_id}' outside safe run directory pattern"
         ));
     }
-    let run_dir = staging_root.join("runs").join(run_id);
-    if !run_dir.exists() {
-        return None;
+    let runs = staging_root.join("runs");
+    let run_dir = runs.join(run_id);
+    for dir in [&runs, &run_dir] {
+        match fs::symlink_metadata(dir) {
+            Ok(meta) if meta.is_dir() && !meta.is_symlink() && !is_reparse_point(&meta) => (),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
+            _ => return Some("refused cleanup: invalid staging directory".into()),
+        }
     }
+
     if let Err(e) = fs::remove_dir_all(&run_dir) {
         return Some(format!("failed to remove temporary run staging dir: {e}"));
     }

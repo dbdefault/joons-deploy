@@ -67,3 +67,17 @@ Keep private inventory (`joons-deploy.toml`) and independent trusted pins (`pins
 ## License
 
 MIT License. See [LICENSE](LICENSE).
+
+## JOONS 3.0 mixed contracts
+
+Deploy accepts the shared version 1 manifest with metadata_only and input_schema.
+Use the matching Developer and Release builds. Unknown version 1 modules still
+need an explicit probe allowlist. The earlier version 2 parser remains available.
+For Gateway, the isolated probe checks the catalog and calls only gateway.info,
+gateway.clients, gateway.modules and gateway.audit. The three management
+mutations require exact input schemas, readOnlyHint=false and destructiveHint=true.
+A contract probe uses JOONS_CONTRACT_PROBE=1 and does not certify live OAuth.
+
+Regenerate the plan after changing the destination, host identity, installation
+paths or consumer settings. Claim files are single-use, including on failure.
+Cleanup is restricted to the current staging run and refuses linked directories.

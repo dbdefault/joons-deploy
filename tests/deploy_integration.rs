@@ -1043,3 +1043,50 @@ fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
         3
     );
 }
+
+#[test]
+fn shared_contract_checks_mutations_without_calling_them() {
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!("../module.json")).unwrap();
+    doc["tools"].as_array_mut().unwrap().push(json!({"id":"sample.write","category":"Test","description":"Requires approval","metadata_only":true,"input_schema":{"type":"object"}}));
+    let parse =
+        |v: &serde_json::Value| parse_and_validate_manifest_bytes(&serde_json::to_vec(v).unwrap());
+    let manifest = parse(&doc).unwrap();
+    let mut live: Vec<Tool> = manifest
+        .tools
+        .iter()
+        .map(|t| {
+            let read = t.access == ToolAccess::Read;
+            let mut tool = Tool::new(
+                t.id.clone(),
+                "test",
+                Arc::new(json!({"type":"object"}).as_object().unwrap().clone()),
+            );
+            tool.annotations = Some(ToolAnnotations::new().read_only(read).destructive(!read));
+            tool
+        })
+        .collect();
+    let (_, probes) = validate_catalog_against_manifest(&live, &manifest).unwrap();
+    assert_eq!(probes.len(), 2);
+    assert!(probes.iter().all(|p| p.access == ToolAccess::Read));
+    live[2].input_schema = Arc::new(Map::new());
+    assert!(validate_catalog_against_manifest(&live, &manifest).is_err());
+    live[2].input_schema = live[0].input_schema.clone();
+    live[2].annotations = Some(ToolAnnotations::new().read_only(false).destructive(false));
+    assert!(validate_catalog_against_manifest(&live, &manifest).is_err());
+    doc["tools"][2]
+        .as_object_mut()
+        .unwrap()
+        .remove("input_schema");
+    assert!(parse(&doc).is_err());
+}
+#[cfg(unix)]
+#[test]
+fn cleanup_rejects_redirected_runs() {
+    let tmp = TempDir::new().unwrap();
+    let out = TempDir::new().unwrap();
+    let run = "run-0123456789abcdef";
+    fs::create_dir(out.path().join(run)).unwrap();
+    std::os::unix::fs::symlink(out.path(), tmp.path().join("runs")).unwrap();
+    assert!(cleanup_run_staging(tmp.path(), run).is_some());
+    assert!(out.path().join(run).is_dir());
+}
