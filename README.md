@@ -58,6 +58,8 @@ Only two read-only tools are exposed over stdio:
 - `deploy.plan`: Returns a sanitized plan preview and prerequisite summary without contacting remote hosts or modifying state. Accepts `{}`.
 - `deploy.versions`: Returns configured target aliases and local installed version summaries without remote probes. Accepts `{}`.
 
+When no deployment targets are configured (no `joons-deploy.toml`, or one with no `[[targets]]`), both tools return `configured: false`, `status: "not_configured"`, a warning, and an empty target list — that empty list means "not set up on this host", not "0 targets exist".
+
 Mutating operations (`apply`, `retry`, `rollback`) are strictly operator CLI commands.
 
 ## Configuration and Independent Pins

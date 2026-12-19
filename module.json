@@ -17,12 +17,12 @@
     {
       "id": "deploy.plan",
       "category": "Deployment/Plan",
-      "description": "Read a sanitized deployment plan preview without contacting remote hosts or modifying state."
+      "description": "Read a sanitized deployment plan preview without contacting remote hosts or modifying state. When no deployment targets are configured, returns configured=false and status=not_configured with an empty target list."
     },
     {
       "id": "deploy.versions",
       "category": "Deployment/Inventory",
-      "description": "Read configured deployment targets and local installed version summaries without modifying state."
+      "description": "Read configured deployment targets and local installed version summaries without modifying state. When no deployment targets are configured, returns configured=false and status=not_configured with an empty target list."
     }
   ]
 }

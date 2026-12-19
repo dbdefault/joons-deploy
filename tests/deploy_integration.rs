@@ -203,6 +203,9 @@ async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     assert_ne!(plan_resp.is_error, Some(true));
     let pv = plan_resp.structured_content.unwrap();
     assert_eq!(pv["configured"], false);
+    assert_eq!(pv["status"], "not_configured");
+    assert_eq!(pv["targets"].as_array().unwrap().len(), 0);
+    assert!(!pv["warnings"].as_array().unwrap().is_empty());
     assert_eq!(pv["product"], "JOONS 3.0");
 
     let ver_resp = client
@@ -212,6 +215,9 @@ async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     assert_ne!(ver_resp.is_error, Some(true));
     let vv = ver_resp.structured_content.unwrap();
     assert_eq!(vv["configured"], false);
+    assert_eq!(vv["status"], "not_configured");
+    assert_eq!(vv["targets"].as_array().unwrap().len(), 0);
+    assert!(!vv["warnings"].as_array().unwrap().is_empty());
     assert_eq!(vv["summary"]["total"], 0);
 
     client.cancel().await.unwrap();

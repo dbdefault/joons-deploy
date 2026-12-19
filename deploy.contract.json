@@ -16,6 +16,7 @@
           "revision",
           "build_commit",
           "configured",
+          "status",
           "action",
           "targets",
           "prerequisites",
@@ -28,6 +29,7 @@
           "revision": { "type": "string", "const": "261218" },
           "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
           "configured": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["configured", "not_configured"] },
           "action": { "type": "string" },
           "targets": { "type": "array" },
           "prerequisites": { "type": "object" },
@@ -47,8 +49,10 @@
           "revision",
           "build_commit",
           "configured",
+          "status",
           "targets",
-          "summary"
+          "summary",
+          "warnings"
         ],
         "properties": {
           "schema_version": { "type": "integer", "const": 1 },
@@ -57,8 +61,10 @@
           "revision": { "type": "string", "const": "261218" },
           "build_commit": { "type": "string", "pattern": "^[0-9a-f]{40}$" },
           "configured": { "type": "boolean" },
+          "status": { "type": "string", "enum": ["configured", "not_configured"] },
           "targets": { "type": "array" },
-          "summary": { "type": "object" }
+          "summary": { "type": "object" },
+          "warnings": { "type": "array" }
         }
       }
     }
