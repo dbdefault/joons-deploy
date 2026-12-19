@@ -57,6 +57,7 @@ struct PlanOutput {
     revision: &'static str,
     build_commit: &'static str,
     configured: bool,
+    status: &'static str,
     action: &'static str,
     requested_module: Option<String>,
     requested_tag: Option<String>,
@@ -92,8 +93,10 @@ struct VersionsOutput {
     revision: &'static str,
     build_commit: &'static str,
     configured: bool,
+    status: &'static str,
     targets: Vec<VersionTargetSummary>,
     summary: VersionsCounts,
+    warnings: Vec<String>,
 }
 
 fn parse_schema_object(raw: &str) -> Arc<Map<String, Value>> {
@@ -113,6 +116,31 @@ fn read_only_annotations() -> ToolAnnotations {
         .open_world(false)
 }
 
+/// A config file with no [[targets]] is not a configured deployment:
+/// reporting it as configured with an empty target list reads exactly
+/// like "0 targets exist". Only a config that names at least one
+/// target counts as configured.
+fn config_status(cfg: &Option<crate::config::DeployConfig>) -> (bool, &'static str) {
+    match cfg {
+        Some(cfg) if !cfg.targets.is_empty() => (true, "configured"),
+        _ => (false, "not_configured"),
+    }
+}
+
+fn not_configured_warning(cfg: &Option<crate::config::DeployConfig>) -> Option<String> {
+    match cfg {
+        None => Some(
+            "No local joons-deploy.toml configured; no deployment targets are configured. This empty list does not mean 0 targets exist."
+                .into(),
+        ),
+        Some(cfg) if cfg.targets.is_empty() => Some(
+            "joons-deploy.toml is present but contains no [[targets]]; no deployment targets are configured. This empty list does not mean 0 targets exist."
+                .into(),
+        ),
+        _ => None,
+    }
+}
+
 #[derive(Clone)]
 pub struct DeployServer {
     config_path: Option<PathBuf>,
@@ -130,7 +158,7 @@ impl DeployServer {
     fn tools(&self) -> Vec<Tool> {
         let mut plan_tool = Tool::new(
             "deploy.plan",
-            "Read a sanitized deployment plan preview without contacting remote hosts or modifying state.",
+            "Read a sanitized deployment plan preview without contacting remote hosts or modifying state. When no deployment targets are configured, returns configured=false and status=not_configured with an empty target list.",
             parse_schema_object(PLAN_INPUT_SCHEMA),
         );
         plan_tool.output_schema = Some(parse_schema_object(PLAN_OUTPUT_SCHEMA));
@@ -138,7 +166,7 @@ impl DeployServer {
 
         let mut versions_tool = Tool::new(
             "deploy.versions",
-            "Read configured deployment targets and local installed version summaries without modifying state.",
+            "Read configured deployment targets and local installed version summaries without modifying state. When no deployment targets are configured, returns configured=false and status=not_configured with an empty target list.",
             parse_schema_object(VERSIONS_INPUT_SCHEMA),
         );
         versions_tool.output_schema = Some(parse_schema_object(VERSIONS_OUTPUT_SCHEMA));
@@ -186,7 +214,10 @@ impl ServerHandler for DeployServer {
 
                 let mut warnings = Vec::new();
                 let mut targets = Vec::new();
-                let configured = cfg.is_some();
+                let (configured, status) = config_status(&cfg);
+                if let Some(w) = not_configured_warning(&cfg) {
+                    warnings.push(w);
+                }
 
                 if let Some(cfg) = cfg {
                     let selected = cfg
@@ -232,10 +263,6 @@ impl ServerHandler for DeployServer {
                             reason,
                         });
                     }
-                } else {
-                    warnings.push(
-                        "No local joons-deploy.toml configured; returning empty preview".into(),
-                    );
                 }
 
                 let output = PlanOutput {
@@ -245,6 +272,7 @@ impl ServerHandler for DeployServer {
                     revision: REVISION,
                     build_commit: BUILD_COMMIT,
                     configured,
+                    status,
                     action: "preview",
                     requested_module: input.module,
                     requested_tag: input.tag,
@@ -275,7 +303,8 @@ impl ServerHandler for DeployServer {
                 let mut installed = 0usize;
                 let mut uninstalled = 0usize;
                 let mut unknown = 0usize;
-                let configured = cfg.is_some();
+                let (configured, status) = config_status(&cfg);
+                let warnings: Vec<String> = not_configured_warning(&cfg).into_iter().collect();
 
                 if let Some(cfg) = cfg {
                     let selected = cfg
@@ -321,6 +350,8 @@ impl ServerHandler for DeployServer {
                     revision: REVISION,
                     build_commit: BUILD_COMMIT,
                     configured,
+                    status,
+                    warnings,
                     summary: VersionsCounts {
                         total: targets.len(),
                         installed,
@@ -348,4 +379,24 @@ pub async fn serve_stdio(
     let server = DeployServer::new(config_path, pins_path);
     server.serve(stdio()).await?.waiting().await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::DeployConfig;
+
+    #[test]
+    fn empty_targets_is_not_configured() {
+        assert_eq!(config_status(&None), (false, "not_configured"));
+        assert!(not_configured_warning(&None).is_some());
+
+        let empty = Some(DeployConfig::default());
+        assert_eq!(config_status(&empty), (false, "not_configured"));
+        assert!(
+            not_configured_warning(&empty)
+                .unwrap()
+                .contains("no [[targets]]")
+        );
+    }
 }

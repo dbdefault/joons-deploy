@@ -191,12 +191,15 @@ async fn run(cli: Cli) -> DeployResult<i32> {
                     "state": state,
                 }));
             }
+            let configured = !rows.is_empty();
             let out = json!({
                 "schema_version": SCHEMA_VERSION,
                 "product": PRODUCT,
                 "module": MODULE,
                 "revision": REVISION,
                 "build_commit": BUILD_COMMIT,
+                "configured": configured,
+                "status": if configured { "configured" } else { "not_configured" },
                 "targets": rows,
             });
             println!("{}", serde_json::to_string_pretty(&out).unwrap());
