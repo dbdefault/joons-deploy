@@ -314,6 +314,7 @@ impl ServerHandler for DeployServer {
                         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
 
                     let mut direct = false;
+                    let mut remote_unprobed = false;
                     for t in selected {
                         if let Some(m) = input.module.as_deref()
                             && !t.approved_modules.iter().any(|x| x == m)
@@ -326,6 +327,10 @@ impl ServerHandler for DeployServer {
                         match state.as_str() {
                             "installed" | "direct_match" => installed += 1,
                             "uninstalled" => uninstalled += 1,
+                            "remote_unprobed" => {
+                                remote_unprobed = true;
+                                unknown += 1;
+                            }
                             _ => unknown += 1,
                         }
                         targets.push(VersionTargetSummary {
@@ -337,6 +342,9 @@ impl ServerHandler for DeployServer {
                             active_commit,
                             state,
                         });
+                    }
+                    if remote_unprobed {
+                        warnings.push("Remote SSH targets show remote_unprobed in read-only MCP queries; run 'joons-deploy versions --probe-remote' or 'joons-deploy plan --probe-remote' over CLI to inspect live remote state.".into());
                     }
                     if direct {
                         warnings.push("Direct installations are inventory-only. direct_match compares the executable with the configured SHA-256, not a release receipt. direct_mismatch counts as unknown.".into());
