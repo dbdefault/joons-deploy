@@ -859,7 +859,7 @@ async fn execute_apply(p: ApplyParams) -> TargetResponse {
         update_target_plan_claim(&target_claim_path, &p.plan_sha256, &p.run_id, "failed");
         return error_response(
             DeployError::StaleTargetState(format!(
-                "expected previous receipt {:?}, found {:?}",
+                "expected previous receipt {:?}, found {:?}; re-run 'joons-deploy plan --probe-remote' to refresh target state",
                 p.expected_previous_receipt, current.active_receipt
             )),
             "preflight",

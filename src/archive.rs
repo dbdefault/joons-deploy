@@ -45,18 +45,43 @@ pub fn verify_minisign(archive_path: &Path, sig_path: &Path, pubkey: &str) -> De
             "detached minisign signature file missing".into(),
         ));
     }
-    let output = Command::new("minisign")
-        .args(["-V", "-m"])
-        .arg(archive_path)
-        .args(["-x"])
-        .arg(sig_path)
-        .args(["-P", pubkey])
-        .output()
-        .map_err(|_| {
-            DeployError::SignatureInvalid(
+    let run_minisign = |bin: &std::ffi::OsStr| {
+        Command::new(bin)
+            .args(["-V", "-m"])
+            .arg(archive_path)
+            .args(["-x"])
+            .arg(sig_path)
+            .args(["-P", pubkey])
+            .output()
+    };
+    let output = match run_minisign(std::ffi::OsStr::new("minisign")) {
+        Ok(out) => out,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let sibling = std::env::current_exe().ok().and_then(|p| {
+                p.parent()
+                    .map(|d| d.join(format!("minisign{}", std::env::consts::EXE_SUFFIX)))
+            });
+            match sibling.filter(|p| p.is_file()) {
+                Some(bin) => run_minisign(bin.as_os_str()).map_err(|_| {
+                    DeployError::SignatureInvalid(
+                        "minisign binary not available; refusing to downgrade to unsigned mode"
+                            .into(),
+                    )
+                })?,
+                None => {
+                    return Err(DeployError::SignatureInvalid(
+                        "minisign binary not available; refusing to downgrade to unsigned mode"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Err(_) => {
+            return Err(DeployError::SignatureInvalid(
                 "minisign binary not available; refusing to downgrade to unsigned mode".into(),
-            )
-        })?;
+            ));
+        }
+    };
     if !output.status.success() {
         return Err(DeployError::SignatureInvalid(
             "minisign signature verification failed; refusing to downgrade".into(),
