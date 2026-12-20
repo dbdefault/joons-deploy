@@ -2,6 +2,8 @@
 
 Generic MIT-licensed deployment coordinator for **JOONS 3.0** modules on Windows and Linux `x86_64`.
 
+Maintainers: see the [maintenance manual](MAINTENANCE.md) for source maps, synthetic inspection, failure triage and operator-only recovery. `not_configured` means this host has no configured targets; it is not proof that no targets exist.
+
 ## Design
 
 - **Single Rust executable** (Rust Edition 2024, `rmcp =3.16.0`, no Python runtime, no resident daemon, no central database).
