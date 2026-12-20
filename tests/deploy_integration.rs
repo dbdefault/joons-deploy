@@ -47,6 +47,7 @@ fn make_local_target(
         ssh_known_hosts: None,
         platform: plat.into(),
         approved_modules: vec!["joons-check".into()],
+        direct_sha256: None,
         install_root: root.to_string_lossy().into_owned(),
         staging_root: stage.to_string_lossy().into_owned(),
         release_bin: release_bin.to_string_lossy().into_owned(),
@@ -170,6 +171,80 @@ fn build_synthetic_tar_gz(
 
     let archive_sha = sha256_file(dest_tar).unwrap();
     (archive_sha, receipt_sha)
+}
+
+#[tokio::test]
+async fn direct_install_is_read_only_and_checked_on_each_query() {
+    let dir = TempDir::new().unwrap();
+    let exe = dir
+        .path()
+        .join(format!("joons-check{}", std::env::consts::EXE_SUFFIX));
+    let config = dir.path().join("inventory.toml");
+    let mut target = make_local_target(
+        "lab",
+        current_platform(),
+        dir.path(),
+        dir.path(),
+        &dir.path().join("joons-release"),
+        None,
+    );
+    target.direct_sha256 = Some(sha256_bytes(b"original"));
+    let cfg = DeployConfig {
+        schema_version: 1,
+        defaults: DefaultsConfig::default(),
+        targets: vec![target.clone()],
+    };
+    fs::write(&config, toml::to_string(&cfg).unwrap()).unwrap();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_joons-deploy"));
+    cmd.arg("--config")
+        .arg(&config)
+        .arg("serve")
+        .kill_on_drop(true);
+    let io = TokioChildProcess::builder(cmd)
+        .process_tree_cleanup(true)
+        .spawn()
+        .unwrap()
+        .0;
+    let client = ().serve(io).await.unwrap();
+    for (contents, expected) in [
+        (None, "uninstalled"),
+        (Some("original"), "direct_match"),
+        (Some("changed"), "direct_mismatch"),
+    ] {
+        if let Some(data) = contents {
+            fs::write(&exe, data).unwrap();
+        }
+        let result = client
+            .call_tool(CallToolRequestParams::new("deploy.versions").with_arguments(Map::new()))
+            .await
+            .unwrap()
+            .structured_content
+            .unwrap();
+        assert_eq!(result["targets"][0]["state"], expected);
+        assert_eq!(
+            result["summary"]["installed"],
+            usize::from(expected == "direct_match")
+        );
+        assert!(result["targets"][0]["active_receipt"].is_null());
+    }
+    let plan = client
+        .call_tool(CallToolRequestParams::new("deploy.plan").with_arguments(Map::new()))
+        .await
+        .unwrap()
+        .structured_content
+        .unwrap();
+    assert_eq!(plan["targets"][0]["eligible"], false);
+    client.cancel().await.unwrap();
+    for rollback in [true, false] {
+        let result = joons_deploy::plan::compute_target_binding_digests(
+            &target,
+            "joons-check",
+            "restore_verified_slot",
+            2,
+            rollback,
+        );
+        assert!(result.is_err());
+    }
 }
 
 #[tokio::test]

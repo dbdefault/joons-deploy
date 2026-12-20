@@ -11,8 +11,8 @@ use rmcp::{ServerHandler, ServiceExt, transport::stdio};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::config::{ConsumerKind, TransportKind, load_config, load_pins};
-use crate::target::inspect_local_version;
+use crate::config::{ConsumerKind, load_config, load_pins};
+use crate::engine::query_target_version;
 use crate::transport::{Prerequisites, check_prerequisites};
 use crate::{BUILD_COMMIT, MODULE, PRODUCT, REVISION, SCHEMA_VERSION};
 
@@ -245,6 +245,8 @@ impl ServerHandler for DeployServer {
 
                         let (eligible, reason) = if !module_approved {
                             (false, Some("module not approved for target".into()))
+                        } else if t.direct_sha256.is_some() {
+                            (false, Some("direct installation is inventory-only".into()))
                         } else if !consumer_ok {
                             (false, Some("web_bridge target lacks consumer_hook".into()))
                         } else if input.module.is_some() && input.tag.is_some() && !pinned {
@@ -304,30 +306,25 @@ impl ServerHandler for DeployServer {
                 let mut uninstalled = 0usize;
                 let mut unknown = 0usize;
                 let (configured, status) = config_status(&cfg);
-                let warnings: Vec<String> = not_configured_warning(&cfg).into_iter().collect();
+                let mut warnings: Vec<String> = not_configured_warning(&cfg).into_iter().collect();
 
                 if let Some(cfg) = cfg {
                     let selected = cfg
                         .select_targets(input.host.as_deref(), input.group.as_deref(), false)
                         .map_err(|e| ErrorData::invalid_params(e.to_string(), None))?;
 
+                    let mut direct = false;
                     for t in selected {
                         if let Some(m) = input.module.as_deref()
                             && !t.approved_modules.iter().any(|x| x == m)
                         {
                             continue;
                         }
-                        // MCP never performs remote network probes by default.
-                        let (active_receipt, active_commit, state) = match t.transport {
-                            TransportKind::Local => {
-                                let info =
-                                    inspect_local_version(std::path::Path::new(&t.install_root));
-                                (info.active_receipt, info.active_commit, info.state)
-                            }
-                            TransportKind::Ssh => (None, None, "remote_unprobed".into()),
-                        };
+                        let (active_receipt, active_commit, state) =
+                            query_target_version(&cfg, t, false).await;
+                        direct |= t.direct_sha256.is_some();
                         match state.as_str() {
-                            "installed" => installed += 1,
+                            "installed" | "direct_match" => installed += 1,
                             "uninstalled" => uninstalled += 1,
                             _ => unknown += 1,
                         }
@@ -340,6 +337,9 @@ impl ServerHandler for DeployServer {
                             active_commit,
                             state,
                         });
+                    }
+                    if direct {
+                        warnings.push("Direct installations are inventory-only. direct_match compares the executable with the configured SHA-256, not a release receipt. direct_mismatch counts as unknown.".into());
                     }
                 }
 

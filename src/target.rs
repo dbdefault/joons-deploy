@@ -357,7 +357,33 @@ fn create_private_dir(dir: &Path) -> DeployResult<()> {
     Ok(())
 }
 
-fn acquire_host_lock(lock_dir: &Path) -> DeployResult<File> {
+#[cfg(all(test, unix))]
+#[test]
+fn finished_deployment_releases_lock_even_with_inherited_descriptor() {
+    let dir = tempfile::tempdir().unwrap();
+    let lock = acquire_host_lock(dir.path()).unwrap();
+    let inherited = lock.0.try_clone().unwrap();
+    assert!(matches!(
+        acquire_host_lock(dir.path()),
+        Err(DeployError::TargetLocked(_))
+    ));
+    drop(lock);
+    let _next = acquire_host_lock(dir.path()).unwrap();
+    drop(inherited);
+}
+
+struct HostLock(File);
+
+impl Drop for HostLock {
+    fn drop(&mut self) {
+        // A concurrent fork can keep the open file description alive after close.
+        if let Err(error) = self.0.unlock() {
+            tracing::warn!(%error, "failed to release deployment lock");
+        }
+    }
+}
+
+fn acquire_host_lock(lock_dir: &Path) -> DeployResult<HostLock> {
     create_private_dir(lock_dir)
         .map_err(|_| DeployError::PrivilegeError("cannot create host lock directory".into()))?;
     let lock_path = lock_dir.join("deploy-host.lock");
@@ -371,7 +397,7 @@ fn acquire_host_lock(lock_dir: &Path) -> DeployResult<File> {
     file.try_lock().map_err(|_| {
         DeployError::TargetLocked("another deployment holds deploy-host.lock".into())
     })?;
-    Ok(file)
+    Ok(HostLock(file))
 }
 
 /// Durable target-side plan deduplication under `deploy-host.lock`.

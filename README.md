@@ -68,6 +68,8 @@ Mutating operations (`apply`, `retry`, `rollback`) are strictly operator CLI com
 
 Keep private inventory (`joons-deploy.toml`) and independent trusted pins (`pins.toml`) outside public repositories. See `fixtures/joons-deploy.toml` and `fixtures/pins.toml` for synthetic examples.
 
+For a directly installed executable outside Release slots, set `direct_sha256` on a local target with a single approved module, the current platform and an absolute `install_root`. Use a separately checked build as the baseline. The executable is `<install_root>/<module>` (`.exe` on Windows). This is a read-only inventory entry: `direct_match` counts as installed, `direct_mismatch` counts as unknown, and neither asserts a receipt or commit. A missing executable counts as uninstalled. Plans cannot apply or roll back these entries. Omit `direct_sha256` for normal Release-managed slots.
+
 ## License
 
 MIT License. See [LICENSE](LICENSE).

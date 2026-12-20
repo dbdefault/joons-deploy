@@ -92,6 +92,8 @@ pub struct TargetConfig {
     pub ssh_known_hosts: Option<String>,
     pub platform: String,
     pub approved_modules: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direct_sha256: Option<String>,
     pub install_root: String,
     pub staging_root: String,
     pub release_bin: String,
@@ -354,6 +356,18 @@ impl DeployConfig {
             {
                 return Err(DeployError::Config(format!(
                     "invalid approved_modules for target '{}'",
+                    t.alias
+                )));
+            }
+            if let Some(hash) = &t.direct_sha256
+                && (t.transport != TransportKind::Local
+                    || t.platform != current_platform()
+                    || t.approved_modules.len() != 1
+                    || !Path::new(&t.install_root).is_absolute()
+                    || !is_valid_sha256(hash))
+            {
+                return Err(DeployError::Config(format!(
+                    "invalid direct installation for '{}'",
                     t.alias
                 )));
             }
