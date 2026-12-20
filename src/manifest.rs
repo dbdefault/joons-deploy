@@ -112,6 +112,7 @@ pub fn known_v1_probes(executable: &str) -> Option<&'static [&'static str]> {
         "joons-link" => Some(&["link.devices"]),
         "joons-search" => Some(&["search.guide"]),
         "joons-phone" => Some(&["phone.list"]),
+        "joons-hands" => Some(&["screen.xcap"]),
         _ => None,
     }
 }
