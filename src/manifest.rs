@@ -108,6 +108,7 @@ pub fn known_v1_probes(executable: &str) -> Option<&'static [&'static str]> {
         "joons-deploy" => Some(&["deploy.plan", "deploy.versions"]),
         "joons-vpn" => Some(&["vpn.status", "vpn.exit"]),
         "joons-files" => Some(&["files.list"]),
+        "joons-exec" => Some(&["exec.which"]),
         _ => None,
     }
 }
