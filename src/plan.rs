@@ -154,6 +154,12 @@ pub fn compute_target_binding_digests(
     retain_healthy_slots: usize,
     is_rollback: bool,
 ) -> DeployResult<(String, String)> {
+    if target.direct_sha256.is_some() {
+        return Err(DeployError::Config(format!(
+            "direct installation '{}' is inventory-only",
+            target.alias
+        )));
+    }
     let exec_binding = compute_target_exec_binding_sha256(
         &target.platform,
         module,

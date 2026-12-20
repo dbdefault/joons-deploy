@@ -4,6 +4,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::archive::sha256_file;
 use crate::config::{DeployConfig, PinsCatalog, TargetConfig, TransportKind};
 use crate::error::{DeployError, DeployResult};
 use crate::plan::{
@@ -62,6 +63,23 @@ pub async fn query_target_version(
 ) -> (Option<String>, Option<String>, String) {
     match target.transport {
         TransportKind::Local => {
+            if let Some(expected) = &target.direct_sha256 {
+                let path = Path::new(&target.install_root).join(format!(
+                    "{}{}",
+                    target.approved_modules[0],
+                    std::env::consts::EXE_SUFFIX
+                ));
+                let state = match path.symlink_metadata() {
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => "uninstalled",
+                    Ok(meta) if meta.is_file() => match sha256_file(&path) {
+                        Ok(hash) if hash == *expected => "direct_match",
+                        Ok(_) => "direct_mismatch",
+                        Err(_) => "unknown",
+                    },
+                    _ => "unknown",
+                };
+                return (None, None, state.into());
+            }
             let info = inspect_local_version(Path::new(&target.install_root));
             (info.active_receipt, info.active_commit, info.state)
         }
