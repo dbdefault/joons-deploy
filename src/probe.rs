@@ -8,7 +8,7 @@ use rmcp::model::{CallToolRequestParams, Tool};
 use rmcp::transport::TokioChildProcess;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use tokio::process::Command;
+
 use tokio::time::timeout;
 
 use crate::archive::sha256_file;
@@ -81,7 +81,7 @@ async fn run_mcp_probe(
     executable_sha256: Option<String>,
     direct_serve: bool,
 ) -> DeployResult<ProbeResult> {
-    let mut cmd = Command::new(program);
+    let mut cmd = crate::background_async(program);
     if direct_serve {
         for arg in &manifest.args {
             cmd.arg(arg);
@@ -132,7 +132,7 @@ async fn run_mcp_probe(
                     mt.id
                 )));
             }
-            let val = call_tool_ok(&client, &mt.id, Map::new()).await?;
+            let val = call_tool_ok(&client, probe_request(mt)).await?;
             probed_tools.push(mt.id.clone());
             responses.insert(mt.id.clone(), val);
         }
@@ -275,6 +275,73 @@ pub fn validate_catalog_against_manifest<'a>(
     Ok((tools_seen, probe_list))
 }
 
+#[test]
+fn joons_files_v1_probe_payload() {
+    let manifest = serde_json::json!({
+        "schema_version": 1,
+        "product": "JOONS 3.0",
+        "module": "JOONS Files",
+        "revision": "261218",
+        "repository": "dbdefault/joons-files",
+        "transport": "stdio",
+        "executable": "joons-files",
+        "args": ["serve"],
+        "targets": ["windows-x86_64", "linux-x86_64"],
+        "tools": [
+            {"id": "files.list", "category": "Files/List", "description": "List a directory"},
+            {"id": "files.programs", "category": "Files/Diagnostics", "description": "Check helpers"}
+        ]
+    });
+    let manifest =
+        crate::manifest::parse_and_validate_manifest_bytes(&manifest.to_string().into_bytes())
+            .unwrap();
+    let payloads: Vec<_> = manifest
+        .tools
+        .iter()
+        .filter(|tool| tool.probe)
+        .map(|tool| serde_json::to_value(probe_request(tool)).unwrap())
+        .collect();
+    assert_eq!(
+        payloads,
+        [serde_json::json!({"name": "files.programs", "arguments": {}})]
+    );
+}
+
+#[test]
+fn developer_commit_is_evidence_from_info_only() {
+    let check = |values: &BTreeMap<String, Value>| {
+        extract_and_verify_probe_responses("joons-developer", values)
+    };
+    let commit = "a".repeat(40);
+    let mut values = BTreeMap::from([(
+        "developer.check".into(),
+        serde_json::json!({"ok":true,"commit":commit}),
+    )]);
+    assert_eq!(check(&values).unwrap(), None);
+    for invalid in [
+        serde_json::json!(null),
+        serde_json::json!(""),
+        serde_json::json!("0".repeat(40)),
+        serde_json::json!("bad"),
+        serde_json::json!(42),
+    ] {
+        values.insert(
+            "developer.info".into(),
+            serde_json::json!({"commit":invalid}),
+        );
+        assert_eq!(check(&values).unwrap(), None);
+    }
+    values.insert(
+        "developer.info".into(),
+        serde_json::json!({"commit":commit}),
+    );
+    assert_eq!(check(&values).unwrap().as_deref(), Some(commit.as_str()));
+    values.insert("developer.check".into(), serde_json::json!({"ok":false}));
+    assert!(check(&values).is_err());
+    values.remove("developer.check");
+    assert!(check(&values).is_err());
+}
+
 fn extract_and_verify_probe_responses(
     module_id: &str,
     responses: &BTreeMap<String, Value>,
@@ -325,8 +392,15 @@ fn extract_and_verify_probe_responses(
                     "developer.check returned ok != true".into(),
                 ));
             }
-            // Developer does not expose build_commit in tool payload; never assign from plan.
-            Ok(None)
+            // Preserve only the reported build. The all-zero placeholder is not evidence.
+            Ok(responses
+                .get("developer.info")
+                .and_then(|info| info.get("commit"))
+                .and_then(Value::as_str)
+                .filter(|value| {
+                    crate::config::is_valid_commit(value) && value.bytes().any(|b| b != b'0')
+                })
+                .map(str::to_owned))
         }
         "joons-deploy" => {
             let plan_val = responses.get("deploy.plan").ok_or_else(|| {
@@ -352,13 +426,17 @@ fn extract_and_verify_probe_responses(
     }
 }
 
+fn probe_request(tool: &ManifestTool) -> CallToolRequestParams {
+    CallToolRequestParams::new(tool.id.clone()).with_arguments(Map::new())
+}
+
 async fn call_tool_ok(
     client: &rmcp::service::RunningService<rmcp::RoleClient, ()>,
-    name: &str,
-    args: Map<String, Value>,
+    request: CallToolRequestParams,
 ) -> DeployResult<Value> {
+    let name = request.name.clone();
     let resp = client
-        .call_tool(CallToolRequestParams::new(name.to_owned()).with_arguments(args))
+        .call_tool(request)
         .await
         .map_err(|e| DeployError::ProbeFailed(format!("tool '{name}' call failed: {e}")))?;
     if resp.is_error == Some(true) {

@@ -2,7 +2,6 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{self, Read};
 use std::path::{Component, Path, PathBuf};
-use std::process::Command;
 
 use flate2::read::GzDecoder;
 use serde_json::Value;
@@ -46,7 +45,7 @@ pub fn verify_minisign(archive_path: &Path, sig_path: &Path, pubkey: &str) -> De
         ));
     }
     let run_minisign = |bin: &std::ffi::OsStr| {
-        Command::new(bin)
+        crate::background_sync(bin)
             .args(["-V", "-m"])
             .arg(archive_path)
             .args(["-x"])
@@ -286,6 +285,8 @@ pub fn extract_and_verify_archive(
             "receipt.json files map must include module.json".into(),
         ));
     }
+    let mut verified_hashes =
+        std::collections::HashMap::<String, String>::with_capacity(files_obj.len());
     for (fname, expected_hash_val) in files_obj {
         let expected_hash = expected_hash_val
             .as_str()
@@ -297,6 +298,7 @@ pub fn extract_and_verify_archive(
             )));
         }
         let actual_hash = sha256_file(&fpath)?;
+        verified_hashes.insert(fname.clone(), actual_hash.clone());
         if actual_hash != expected_hash {
             return Err(DeployError::ArchiveInvalid(format!(
                 "digest mismatch for '{fname}'"
@@ -322,7 +324,16 @@ pub fn extract_and_verify_archive(
             .next()
             .ok_or_else(|| DeployError::ArchiveInvalid("malformed SHA256SUMS filename".into()))?;
         let fpath = dest_dir.join(fname);
-        if !fpath.is_file() || sha256_file(&fpath)? != sum {
+        let actual_hash = match verified_hashes.get(fname) {
+            Some(cached) if fpath.is_file() => cached.clone(),
+            _ if fpath.is_file() => sha256_file(&fpath)?,
+            _ => {
+                return Err(DeployError::ArchiveInvalid(format!(
+                    "SHA256SUMS verification failed for '{fname}'"
+                )));
+            }
+        };
+        if actual_hash != sum {
             return Err(DeployError::ArchiveInvalid(format!(
                 "SHA256SUMS verification failed for '{fname}'"
             )));

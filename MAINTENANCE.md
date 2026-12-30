@@ -12,7 +12,7 @@ Developer owns detailed MCP contracts; Release owns local CI, receipts, slots, p
 
 Build prerequisites are Rust edition 2024, Cargo and a native linker. Controller operations use `ssh` and `scp`/`sftp`; `gh` is needed for GitHub downloads and `minisign` for signed releases. Remote targets need OpenSSH Server and independently bootstrapped trusted Deploy and Release binaries. Current published Linux packages require glibc 2.39 or newer. SSH uses batch mode, strict host-key checking and no agent forwarding. Inventory and independently trusted pins belong outside public repositories; [synthetic inventory](fixtures/joons-deploy.toml) and [synthetic pins](fixtures/pins.toml) show version 1 structures, not real deployment credentials.
 
-`--config PATH` and `--pins PATH` are global options. `plan` takes module, tag, target selection (`--host`, `--group` or `--all`) and `--out`; it can take `--archive` and `--probe-remote`. It creates a reviewable plan bound to archive and receipt pins. `versions` supports target selection and optional `--probe-remote`. Errors print JSON with `ok: false`, `error_code` and `message`. Exit 0 means all targets verified or unchanged and verified; 1 means hard/verification/rollback failure or unknown post-switch state; 2 means input or configuration error; 3 means only pre-change `pending_unreachable` targets remain.
+`--config PATH` and `--pins PATH` are global options. `plan` takes module, tag, target selection (`--host`, `--group` or `--all`) and `--out`; it can take `--archive` and `--probe-remote`. It creates a reviewable plan bound to archive and receipt pins. `versions` supports target selection and optional `--probe-remote`. Errors print JSON with `ok: false`, `error_code` and `message`. Exit 0 means the command completed (`versions` can contain unqueried rows and `plan` only creates a plan). Check per-target verification results and receipts before reporting a successful deployment; 1 means hard/verification/rollback failure or unknown post-switch state; 2 means input or configuration error; 3 means only pre-change `pending_unreachable` targets remain.
 
 `serve` runs a stdio MCP server. `deploy.plan` and `deploy.versions` accept `{}` and provide sanitized local previews without remote calls or writes. No targets configured yields `configured: false`, `status: "not_configured"`, warning and empty list; this is not evidence that no targets exist elsewhere. The CLI's optional remote probes are distinct from these MCP calls.
 
@@ -129,3 +129,11 @@ For an authorized change, create a separate GitHub branch from the intended base
 Inspect the PR Checks and conversation for the actual checked commit, names, logs and conclusions. This source snapshot contains no GitHub workflow; `[skip ci]` may skip hosted checks, and missing or skipped checks are not passing results. GitHub-only editing cannot establish the native format, Clippy, locked release tests/build, Developer contract and Release CI evidence in AGENTS. Obtain actual commands, platform, exit statuses and tested commit from an authorized native runner, or explicitly report them unverified; a live MCP probe is a separate authorized target operation.
 
 For an authorized source revert, use the merged PR's GitHub **Revert** button when available, inspect the resulting revert PR and evidence, and merge only with approval. If unavailable, request a maintainer-prepared revert branch and PR; do not rewrite shared history. Reverting coordinator source does not reverse a rollout: use a fresh operator-approved rollback plan and its exact digest, then verify each target and live consumer.
+
+### Evidence after activation
+
+A verified deployment means that the installed launcher passed the MCP
+contract probe. Probe-aware tools can return synthetic responses. The local
+prerequisite checks cover executable availability and help or version output.
+Neither step establishes live service access, valid OAuth or normal end-to-end
+operation. Obtain approval for a separate functional check when needed.

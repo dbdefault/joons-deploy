@@ -1,12 +1,12 @@
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tokio::io::AsyncWriteExt;
-use tokio::process::Command as TokioCommand;
+
 use tokio::time::timeout;
 
 use crate::archive::sha256_bytes;
@@ -15,6 +15,23 @@ use crate::error::{DeployError, DeployResult};
 
 pub const MAX_REMOTE_OUTPUT_BYTES: usize = 512 * 1024;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CommandProbeStatus {
+    Verified,
+    StartedUnverified,
+    NotInstalled,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrerequisiteDetails {
+    pub ssh: CommandProbeStatus,
+    pub scp: CommandProbeStatus,
+    pub sftp: CommandProbeStatus,
+    pub gh: CommandProbeStatus,
+    pub minisign: CommandProbeStatus,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Prerequisites {
     pub ssh: bool,
@@ -22,6 +39,8 @@ pub struct Prerequisites {
     pub sftp: bool,
     pub gh: bool,
     pub minisign: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub details: Option<PrerequisiteDetails>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -33,22 +52,54 @@ pub struct SshEffectiveIdentity {
     pub pinned_host_identity_sha256: String,
 }
 
-fn has_command(bin: &str, arg: &str) -> bool {
-    Command::new(bin)
-        .arg(arg)
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .status()
-        .is_ok()
+pub fn probe_command_status(
+    bin: &str,
+    version_args: &[&str],
+    fallback_help_args: Option<&[&str]>,
+) -> CommandProbeStatus {
+    let run = |args: &[&str]| {
+        crate::background_sync(bin)
+            .args(args)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+    };
+
+    match run(version_args) {
+        Ok(status) if status.success() => CommandProbeStatus::Verified,
+        Ok(_) => {
+            if let Some(help_args) = fallback_help_args {
+                match run(help_args) {
+                    Ok(status) if status.success() => CommandProbeStatus::Verified,
+                    Ok(_) | Err(_) => CommandProbeStatus::StartedUnverified,
+                }
+            } else {
+                CommandProbeStatus::StartedUnverified
+            }
+        }
+        Err(_) => CommandProbeStatus::NotInstalled,
+    }
 }
 
 pub fn check_prerequisites() -> Prerequisites {
+    let ssh = probe_command_status("ssh", &["-V"], None);
+    let scp = probe_command_status("scp", &["-V"], Some(&["-h"]));
+    let sftp = probe_command_status("sftp", &["-V"], Some(&["-h"]));
+    let gh = probe_command_status("gh", &["--version"], None);
+    let minisign = probe_command_status("minisign", &["-v"], None);
     Prerequisites {
-        ssh: has_command("ssh", "-V"),
-        scp: has_command("scp", "-V") || has_command("scp", "-h"),
-        sftp: has_command("sftp", "-V") || has_command("sftp", "-h"),
-        gh: has_command("gh", "--version"),
-        minisign: has_command("minisign", "-v"),
+        ssh: ssh == CommandProbeStatus::Verified,
+        scp: scp == CommandProbeStatus::Verified,
+        sftp: sftp == CommandProbeStatus::Verified,
+        gh: gh == CommandProbeStatus::Verified,
+        minisign: minisign == CommandProbeStatus::Verified,
+        details: Some(PrerequisiteDetails {
+            ssh,
+            scp,
+            sftp,
+            gh,
+            minisign,
+        }),
     }
 }
 
@@ -124,7 +175,7 @@ pub fn resolve_ssh_effective_identity(target: &TargetConfig) -> DeployResult<Ssh
         known_hosts_files.push(expand_tilde(kh));
     }
 
-    if let Ok(out) = Command::new("ssh")
+    if let Ok(out) = crate::background_sync("ssh")
         .args(["-G", "--", &destination])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -208,12 +259,25 @@ pub fn resolve_ssh_effective_identity(target: &TargetConfig) -> DeployResult<Ssh
     })
 }
 
-pub fn acquire_artifact(
+fn sanitize_cache_key(raw: &str) -> String {
+    raw.chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '.' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect()
+}
+
+pub async fn acquire_artifact(
     repository: &str,
     tag: &str,
     asset: &str,
     local_override: Option<&Path>,
     download_dir: &Path,
+    command_timeout_secs: u64,
 ) -> DeployResult<PathBuf> {
     if let Some(local) = local_override {
         if !local.is_file() {
@@ -223,34 +287,51 @@ pub fn acquire_artifact(
         }
         return Ok(local.to_path_buf());
     }
-    std::fs::create_dir_all(download_dir)?;
-    let out = Command::new("gh")
-        .args([
-            "release",
-            "download",
-            tag,
-            "--repo",
-            repository,
-            "--pattern",
-            asset,
-            "--dir",
-        ])
-        .arg(download_dir)
-        .arg("--clobber")
-        .output()
-        .map_err(|_| DeployError::ExternalTool("gh CLI not available".into()))?;
+    let scoped_dir = download_dir.join(format!(
+        "{}_{}",
+        sanitize_cache_key(repository),
+        sanitize_cache_key(tag)
+    ));
+    let cached_path = scoped_dir.join(asset);
+    if cached_path.is_file() {
+        return Ok(cached_path);
+    }
+    std::fs::create_dir_all(&scoped_dir)?;
+    let mut cmd = crate::background_async("gh");
+    cmd.args([
+        "release",
+        "download",
+        tag,
+        "--repo",
+        repository,
+        "--pattern",
+        asset,
+        "--dir",
+    ])
+    .arg(&scoped_dir)
+    .arg("--clobber")
+    .kill_on_drop(true);
+    let out = match timeout(Duration::from_secs(command_timeout_secs), cmd.output()).await {
+        Ok(res) => res.map_err(|_| DeployError::ExternalTool("gh CLI not available".into()))?,
+        Err(_) => {
+            let _ = fs::remove_file(&cached_path);
+            return Err(DeployError::ExternalTool(format!(
+                "gh release download timed out after {command_timeout_secs}s for {repository}@{tag} ({asset})"
+            )));
+        }
+    };
     if !out.status.success() {
+        let _ = fs::remove_file(&cached_path);
         return Err(DeployError::ExternalTool(format!(
             "gh release download failed for {repository}@{tag} ({asset})"
         )));
     }
-    let path = download_dir.join(asset);
-    if !path.is_file() {
+    if !cached_path.is_file() {
         return Err(DeployError::ExternalTool(
             "downloaded asset missing after gh release download".into(),
         ));
     }
-    Ok(path)
+    Ok(cached_path)
 }
 
 fn ssh_destination_arg(target: &TargetConfig) -> DeployResult<String> {
@@ -276,7 +357,7 @@ pub async fn scp_upload(
 ) -> DeployResult<()> {
     let dest_host = ssh_destination_arg(target)?;
     let dest = format!("{dest_host}:{remote_path}");
-    let mut cmd = TokioCommand::new("scp");
+    let mut cmd = crate::background_async("scp");
     cmd.args([
         "-s",
         "-o",
@@ -328,7 +409,7 @@ pub async fn ssh_exec_stdin_json(
     let dest_host = ssh_destination_arg(target)?;
     // Fixed remote command: invokes the pinned target-side deploy binary with target-exec.
     // All structured parameters pass over stdin JSON (zero shell interpolation).
-    let mut cmd = TokioCommand::new("ssh");
+    let mut cmd = crate::background_async("ssh");
     cmd.args([
         "-T",
         "-o",
@@ -438,4 +519,36 @@ pub fn classify_ssh_error(stderr: &str, post_switch_possible: bool) -> DeployErr
         return DeployError::DisconnectAfterSwitch("SSH transport failed during activation".into());
     }
     DeployError::ExternalTool("SSH command failed".into())
+}
+
+#[cfg(test)]
+mod prerequisite_probe_tests {
+    use super::*;
+
+    #[test]
+    fn probe_distinguishes_exit_zero_nonzero_and_missing_binary() {
+        #[cfg(windows)]
+        let (ok_bin, ok_args, fail_bin, fail_args): (&str, &[&str], &str, &[&str]) =
+            ("cmd", &["/C", "exit", "0"], "cmd", &["/C", "exit", "1"]);
+        #[cfg(not(windows))]
+        let (ok_bin, ok_args, fail_bin, fail_args): (&str, &[&str], &str, &[&str]) =
+            ("sh", &["-c", "exit 0"], "sh", &["-c", "exit 1"]);
+
+        assert_eq!(
+            probe_command_status(ok_bin, ok_args, None),
+            CommandProbeStatus::Verified
+        );
+        assert_eq!(
+            probe_command_status(fail_bin, fail_args, None),
+            CommandProbeStatus::StartedUnverified
+        );
+        assert_eq!(
+            probe_command_status(
+                "definitely-not-a-real-joons-binary-99999",
+                &["--version"],
+                None
+            ),
+            CommandProbeStatus::NotInstalled
+        );
+    }
 }

@@ -15,13 +15,14 @@ use joons_deploy::error::DeployError;
 use joons_deploy::manifest::{ToolAccess, parse_and_validate_manifest_bytes};
 use joons_deploy::plan::{
     PlanAction, build_apply_plan, claim_plan_atomic, compute_target_exec_binding_sha256,
-    load_and_verify_plan, save_plan,
+    load_and_verify_plan, plan_claim_file_path, save_plan,
 };
 use joons_deploy::probe::validate_catalog_against_manifest;
 use joons_deploy::target::{TargetRequest, cleanup_run_staging, execute_target_request};
 use joons_deploy::transport::classify_ssh_error;
+use rmcp::ServiceError;
 use rmcp::ServiceExt;
-use rmcp::model::{CallToolRequestParams, Tool, ToolAnnotations};
+use rmcp::model::{CallToolRequestParams, ErrorCode, Tool, ToolAnnotations};
 use rmcp::transport::TokioChildProcess;
 use serde_json::{Map, json};
 use tar::Builder;
@@ -248,6 +249,58 @@ async fn direct_install_is_read_only_and_checked_on_each_query() {
 }
 
 #[tokio::test]
+async fn empty_inventory_rejects_filters_and_keeps_unfiltered_status() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("empty.toml");
+    fs::write(&path, "targets = []\n").unwrap();
+    let mut cmd = tokio::process::Command::new(env!("CARGO_BIN_EXE_joons-deploy"));
+    cmd.arg("--config")
+        .arg(path)
+        .arg("serve")
+        .kill_on_drop(true);
+    let io = TokioChildProcess::builder(cmd)
+        .process_tree_cleanup(true)
+        .spawn()
+        .unwrap()
+        .0;
+    let client = ().serve(io).await.unwrap();
+    for tool in ["deploy.plan", "deploy.versions"] {
+        let response = client
+            .call_tool(CallToolRequestParams::new(tool).with_arguments(Map::new()))
+            .await
+            .unwrap();
+        let v = response.structured_content.unwrap();
+        assert_eq!(v["status"], "not_configured");
+        assert_eq!(v["configured"], false);
+        assert_eq!(v["targets"], serde_json::json!([]));
+        for (key, expected) in [
+            (
+                "host",
+                "input error: unknown target alias 'sample' (deploy not configured on this host)",
+            ),
+            (
+                "group",
+                "input error: no targets match group 'sample' (deploy not configured on this host)",
+            ),
+        ] {
+            let args = Map::from_iter([(key.to_owned(), serde_json::json!("sample"))]);
+            let err = client
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+                .await
+                .unwrap_err();
+            match err {
+                ServiceError::McpError(e) => {
+                    assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+                    assert_eq!(e.message, expected);
+                }
+                other => panic!("expected MCP error, got {other:?}"),
+            }
+        }
+    }
+    client.cancel().await.unwrap();
+}
+
+#[tokio::test]
 async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     let bin = PathBuf::from(env!("CARGO_BIN_EXE_joons-deploy"));
     let mut cmd = tokio::process::Command::new(&bin);
@@ -264,6 +317,14 @@ async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     let client = ().serve(io).await.unwrap();
     let tools = client.list_all_tools().await.unwrap();
     assert_eq!(tools.len(), 2);
+    let plan = tools.iter().find(|t| t.name == "deploy.plan").unwrap();
+    let description = plan.description.as_deref().unwrap();
+    for field in ["module", "tag", "eligible", "pinned", "warnings"] {
+        assert!(
+            description.contains(field),
+            "missing plan guidance for {field}"
+        );
+    }
     for t in &tools {
         assert_eq!(
             t.annotations.as_ref().and_then(|a| a.read_only_hint),
@@ -294,6 +355,37 @@ async fn mcp_two_tool_contract_unconfigured_and_synthetic() {
     assert_eq!(vv["targets"].as_array().unwrap().len(), 0);
     assert!(!vv["warnings"].as_array().unwrap().is_empty());
     assert_eq!(vv["summary"]["total"], 0);
+
+    for tool in ["deploy.plan", "deploy.versions"] {
+        for (key, expected) in [
+            (
+                "host",
+                "input error: unknown target alias 'seattle-check' (deploy not configured on this host)",
+            ),
+            (
+                "group",
+                "input error: no targets match group 'bogus-group-xyz' (deploy not configured on this host)",
+            ),
+        ] {
+            let value = if key == "host" {
+                "seattle-check"
+            } else {
+                "bogus-group-xyz"
+            };
+            let args = Map::from_iter([(key.to_owned(), serde_json::json!(value))]);
+            let err = client
+                .call_tool(CallToolRequestParams::new(tool).with_arguments(args))
+                .await
+                .unwrap_err();
+            match err {
+                ServiceError::McpError(e) => {
+                    assert_eq!(e.code, ErrorCode::INVALID_PARAMS);
+                    assert_eq!(e.message, expected);
+                }
+                other => panic!("expected MCP error, got {other:?}"),
+            }
+        }
+    }
 
     client.cancel().await.unwrap();
 }
@@ -851,6 +943,99 @@ async fn atomic_plan_claim_blocks_ten_simultaneous_callers_and_second_coordinato
 }
 
 #[tokio::test]
+async fn empty_work_plan_apply_is_not_claimed_but_non_empty_plan_is_claimed() {
+    let tmp = TempDir::new().unwrap();
+    let plat = current_platform().to_owned();
+    let ledger = tmp.path().join("used.jsonl");
+    let cfg = DeployConfig {
+        schema_version: 1,
+        defaults: DefaultsConfig {
+            ledger_path: Some(ledger.to_string_lossy().into_owned()),
+            ..Default::default()
+        },
+        targets: vec![make_local_target(
+            "lab-a",
+            &plat,
+            &tmp.path().join("root"),
+            &tmp.path().join("stage"),
+            &tmp.path().join("fake-release"),
+            None,
+        )],
+    };
+    let mut platforms = BTreeMap::new();
+    platforms.insert(
+        plat.clone(),
+        PlatformPin {
+            asset: "pkg.tar.gz".into(),
+            archive_sha256: "a".repeat(64),
+            receipt_sha256: "b".repeat(64),
+            signature_asset: None,
+            min_glibc: None,
+        },
+    );
+    let pins = PinsCatalog {
+        schema_version: 1,
+        releases: vec![ReleasePin {
+            module: "joons-check".into(),
+            repository: "dbdefault/joons-check".into(),
+            tag: "261218-test".into(),
+            commit: "4c9a698b507feb2f54e3ee802e46389f13a01e40".into(),
+            signature_required: false,
+            minisign_pubkey: None,
+            platforms,
+        }],
+    };
+
+    let empty_plan = build_apply_plan(
+        &cfg,
+        &pins,
+        "joons-check",
+        "261218-test",
+        &[],
+        &Default::default(),
+        None,
+        PlanAction::Apply,
+    )
+    .unwrap();
+    assert!(empty_plan.targets.is_empty());
+    let empty_path = tmp.path().join("empty-plan.json");
+    let empty_sha = save_plan(&empty_path, &empty_plan).unwrap();
+
+    let err = execute_plan(&cfg, Some(&pins), &empty_plan, &empty_sha)
+        .await
+        .unwrap_err();
+    assert!(matches!(err, DeployError::Input(_)));
+    assert!(err.to_string().contains("no target work"));
+    assert!(!plan_claim_file_path(&ledger, &empty_sha).exists());
+    assert!(!ledger.exists());
+    assert!(empty_path.exists());
+    let (_, verified_sha) = load_and_verify_plan(&empty_path, &empty_sha, Some(&ledger)).unwrap();
+    assert_eq!(verified_sha, empty_sha);
+
+    let non_empty_plan = build_apply_plan(
+        &cfg,
+        &pins,
+        "joons-check",
+        "261218-test",
+        &[&cfg.targets[0]],
+        &Default::default(),
+        Some(&tmp.path().join("missing.tar.gz")),
+        PlanAction::Apply,
+    )
+    .unwrap();
+    let non_empty_path = tmp.path().join("non-empty-plan.json");
+    let non_empty_sha = save_plan(&non_empty_path, &non_empty_plan).unwrap();
+    let report = execute_plan(&cfg, Some(&pins), &non_empty_plan, &non_empty_sha)
+        .await
+        .unwrap();
+    assert_eq!(report.exit_code, 1);
+    assert!(plan_claim_file_path(&ledger, &non_empty_sha).exists());
+    assert!(ledger.exists());
+    let replay = load_and_verify_plan(&non_empty_path, &non_empty_sha, Some(&ledger)).unwrap_err();
+    assert_eq!(replay.code(), "PLAN_REPLAYED");
+}
+
+#[tokio::test]
 async fn prepare_run_and_scoped_cleanup_preserve_intent_and_reject_traversal() {
     let tmp = TempDir::new().unwrap();
     let staging = tmp.path().join("staging");
@@ -1069,8 +1254,10 @@ fn rollback_exit_code_distinguishes_manual_success_and_auto_recovery() {
         status: status.into(),
         phase: "complete".into(),
         error_code: error_code.map(str::to_owned),
+        detail: None,
         previous_receipt: Some("a".repeat(64)),
         requested_receipt: "b".repeat(64),
+        archive_sha256: None,
         observed_build: Some("4c9a698b507feb2f54e3ee802e46389f13a01e40".into()),
         installed_state: "installed".into(),
         live_state: "activated".into(),

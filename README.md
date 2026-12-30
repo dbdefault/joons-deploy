@@ -1,5 +1,17 @@
 # JOONS 3.0 · JOONS Deploy 261218
 
+## Why this deployment is private (2026-12-21)
+
+The public base `33a333c` does not recognize the Obsidian v1 manifest. It
+rejects even a correctly signed package before activation. This private build
+registers exactly `notes.guide` as its read-only deployment check: no vault
+selection, document changes, external accounts or live user data are needed.
+It does not trust arbitrary modules or allow a write test on a real database.
+Keep the signed archive, plan digest, receipt, verified launcher and previous
+slot checks in force. Review this internal trust decision on upstream updates.
+Use the private repository for deployment policy, never for signing keys,
+live configuration or host inventories. Leave public upstream unchanged.
+
 Generic MIT-licensed deployment coordinator for **JOONS 3.0** modules on Windows and Linux `x86_64`.
 
 Maintainers: see the [maintenance manual](MAINTENANCE.md) for source maps, synthetic inspection, failure triage and operator-only recovery. `not_configured` means this host has no configured targets; it is not proof that no targets exist.
@@ -48,7 +60,7 @@ joons-deploy serve
 
 ## Exit Codes
 
-- `0`: All targets verified (or unchanged and verified).
+- `0`: The command completed. For `versions`, inspect each row for missing or unqueried remote state. For `plan`, success means the plan was created. Confirm deployment separately using verification results and receipts for every intended target.
 - `1`: Hard failure, verification failure, rollback failure, or unknown post-switch state.
 - `2`: Input or configuration error.
 - `3`: Only pre-change `pending_unreachable` targets remain.

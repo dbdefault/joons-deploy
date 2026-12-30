@@ -287,6 +287,15 @@ pub fn build_apply_plan(
             target_exec_binding_sha256,
         });
     }
+    if local_archive.is_some() {
+        let unique_shas: std::collections::BTreeSet<&str> =
+            targets.iter().map(|t| t.archive_sha256.as_str()).collect();
+        if unique_shas.len() > 1 {
+            return Err(DeployError::Input(
+                "single --local-archive cannot satisfy targets expecting different platform archive hashes; split plan by platform".into(),
+            ));
+        }
+    }
 
     Ok(DeployPlan {
         schema_version: SCHEMA_VERSION,
@@ -613,17 +622,15 @@ pub fn finalize_plan_claim(
         "updated_at_utc": format_utc(now_utc()),
     });
     let tmp_path = claim_path.with_extension("json.tmp");
-    if let Ok(mut f) = OpenOptions::new()
+    let mut f = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .open(&tmp_path)
-    {
-        let _ = f.write_all(&serde_json::to_vec_pretty(&updated).unwrap_or_default());
-        let _ = f.sync_all();
-        drop(f);
-        let _ = fs::rename(&tmp_path, claim_path);
-    }
+        .open(&tmp_path)?;
+    f.write_all(&serde_json::to_vec_pretty(&updated).unwrap_or_default())?;
+    f.sync_all()?;
+    drop(f);
+    fs::rename(&tmp_path, claim_path)?;
     append_ledger_entry(ledger_path, run_id, plan_sha256, state, Some(exit_code))
 }
 

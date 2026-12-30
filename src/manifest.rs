@@ -107,10 +107,11 @@ pub fn known_v1_probes(executable: &str) -> Option<&'static [&'static str]> {
         "joons-developer" => Some(&["developer.info", "developer.check"]),
         "joons-deploy" => Some(&["deploy.plan", "deploy.versions"]),
         "joons-vpn" => Some(&["vpn.status", "vpn.exit"]),
-        "joons-files" => Some(&["files.list"]),
+        "joons-files" => Some(&["files.programs"]),
         "joons-exec" => Some(&["exec.which"]),
         "joons-link" => Some(&["link.devices"]),
         "joons-search" => Some(&["search.guide"]),
+        "joons-obsidian" => Some(&["notes.guide"]),
         "joons-phone" => Some(&["phone.list"]),
         "joons-hands" => Some(&["screen.xcap"]),
         _ => None,
@@ -335,4 +336,13 @@ pub fn load_verified_slot_manifest(slot_dir: &Path) -> DeployResult<ModuleManife
         )));
     }
     Ok(manifest)
+}
+
+#[test]
+fn obsidian_probe_is_read_only() {
+    assert_eq!(
+        known_v1_probes("joons-obsidian"),
+        Some(&["notes.guide"][..])
+    );
+    assert_eq!(known_v1_probes("joons-obsidian-other"), None);
 }

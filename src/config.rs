@@ -241,19 +241,52 @@ pub fn default_pins_path() -> Option<PathBuf> {
     default_config_path().and_then(|p| p.parent().map(|dir| dir.join("pins.toml")))
 }
 
-pub fn load_config(explicit: Option<&Path>) -> DeployResult<Option<DeployConfig>> {
-    let path = match explicit {
-        Some(p) => p.to_path_buf(),
-        None => match default_config_path() {
-            Some(p) if p.exists() => p,
-            _ => return Ok(None),
-        },
+fn read_settings(
+    explicit: Option<&Path>,
+    default: impl FnOnce() -> Option<PathBuf>,
+    label: &str,
+) -> DeployResult<Option<String>> {
+    let Some(path) = explicit.map(Path::to_owned).or_else(default) else {
+        return Ok(None);
     };
-    if !path.exists() {
-        return Err(DeployError::Config("configuration file not found".into()));
+    match fs::read_to_string(path) {
+        Ok(raw) => Ok(Some(raw)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if explicit.is_none() {
+                Ok(None)
+            } else {
+                Err(DeployError::Config(format!("{label} file not found")))
+            }
+        }
+        Err(_) => Err(DeployError::Config(format!("failed to read {label} file"))),
     }
-    let raw = fs::read_to_string(&path)
-        .map_err(|_| DeployError::Config("failed to read configuration file".into()))?;
+}
+
+#[test]
+fn missing_settings_are_optional_only_for_defaults() {
+    let dir = tempfile::tempdir().unwrap();
+    let missing = dir.path().join("missing.toml");
+    assert!(
+        read_settings(None, || None, "configuration")
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        read_settings(None, || Some(missing.clone()), "configuration")
+            .unwrap()
+            .is_none()
+    );
+    assert!(read_settings(None, || Some(dir.path().to_owned()), "configuration").is_err());
+    assert!(load_config(Some(&missing)).is_err());
+    assert!(load_pins(Some(&missing)).is_err());
+    assert!(load_config(Some(dir.path())).is_err());
+    assert!(load_pins(Some(dir.path())).is_err());
+}
+
+pub fn load_config(explicit: Option<&Path>) -> DeployResult<Option<DeployConfig>> {
+    let Some(raw) = read_settings(explicit, default_config_path, "configuration")? else {
+        return Ok(None);
+    };
     let cfg: DeployConfig = toml::from_str(&raw)
         .map_err(|_| DeployError::Config("invalid configuration TOML syntax or fields".into()))?;
     cfg.validate()?;
@@ -261,18 +294,9 @@ pub fn load_config(explicit: Option<&Path>) -> DeployResult<Option<DeployConfig>
 }
 
 pub fn load_pins(explicit: Option<&Path>) -> DeployResult<Option<PinsCatalog>> {
-    let path = match explicit {
-        Some(p) => p.to_path_buf(),
-        None => match default_pins_path() {
-            Some(p) if p.exists() => p,
-            _ => return Ok(None),
-        },
+    let Some(raw) = read_settings(explicit, default_pins_path, "trusted pins")? else {
+        return Ok(None);
     };
-    if !path.exists() {
-        return Err(DeployError::Config("trusted pins file not found".into()));
-    }
-    let raw = fs::read_to_string(&path)
-        .map_err(|_| DeployError::Config("failed to read trusted pins file".into()))?;
     let pins: PinsCatalog = toml::from_str(&raw)
         .map_err(|_| DeployError::Config("invalid trusted pins TOML syntax or fields".into()))?;
     pins.validate()?;
@@ -393,7 +417,6 @@ impl DeployConfig {
         &self,
         host: Option<&str>,
         group: Option<&str>,
-        all: bool,
     ) -> DeployResult<Vec<&TargetConfig>> {
         let mut selected = Vec::new();
         if let Some(h) = host {
@@ -402,6 +425,13 @@ impl DeployConfig {
                 .iter()
                 .find(|t| t.alias == h)
                 .ok_or_else(|| DeployError::Input(format!("unknown target alias '{h}'")))?;
+            if let Some(g) = group
+                && !t.groups.iter().any(|x| x == g)
+            {
+                return Err(DeployError::Input(format!(
+                    "target '{h}' is not in group '{g}'"
+                )));
+            }
             selected.push(t);
         } else if let Some(g) = group {
             for t in &self.targets {
@@ -413,7 +443,6 @@ impl DeployConfig {
                 return Err(DeployError::Input(format!("no targets match group '{g}'")));
             }
         } else {
-            let _ = all;
             selected.extend(self.targets.iter());
         }
         Ok(selected)

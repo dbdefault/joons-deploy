@@ -16,6 +16,9 @@
     "requested_tag",
     "targets",
     "prerequisites",
+    "prerequisites_ok",
+    "unverified_prerequisites",
+    "warning",
     "warnings"
   ],
   "properties": {
@@ -55,9 +58,79 @@
         "scp": { "type": "boolean" },
         "sftp": { "type": "boolean" },
         "gh": { "type": "boolean" },
-        "minisign": { "type": "boolean" }
+        "minisign": { "type": "boolean" },
+        "details": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
+            "ssh",
+            "scp",
+            "sftp",
+            "gh",
+            "minisign"
+          ],
+          "properties": {
+            "ssh": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "started_unverified",
+                "not_installed"
+              ]
+            },
+            "scp": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "started_unverified",
+                "not_installed"
+              ]
+            },
+            "sftp": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "started_unverified",
+                "not_installed"
+              ]
+            },
+            "gh": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "started_unverified",
+                "not_installed"
+              ]
+            },
+            "minisign": {
+              "type": "string",
+              "enum": [
+                "verified",
+                "started_unverified",
+                "not_installed"
+              ]
+            }
+          }
+        }
       }
     },
+    "prerequisites_ok": { "type": "boolean" },
+    "unverified_prerequisites": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "status"],
+        "properties": {
+          "name": { "type": "string" },
+          "status": {
+            "type": "string",
+            "enum": ["verified", "started_unverified", "not_installed"]
+          }
+        }
+      }
+    },
+    "warning": { "type": ["string", "null"] },
     "warnings": {
       "type": "array",
       "items": { "type": "string" }
